@@ -1,0 +1,7 @@
+# upstream checkout and build outputs
+FastFlowLM/
+build/
+run/
+
+# python bytecode
+__pycache__/
