@@ -1,17 +1,36 @@
 // StrixFlow.cpp - the sf_* surface (StrixFlow.h).
 // Built as a second target of FastFlowLM's own CMake project (see inject.cmake): flm's sources without main.cpp,
-// server\, runner\ and pull\, plus this file and diffusion\. No upstream file is edited.
+// server\, runner\ and pull\, plus this file and diffusion\. The checkout is our `strixflow` branch of FastFlowLM: a
+// release tag and a small patch set (README, Build).
 #include "StrixFlow.h"
 
 #include "AutoModel/all_models.hpp"
 #include "AutoModel/automodel.hpp"
+#include "AutoModel/gemma4_12b_thought.hpp"
 #include "AutoModel/model_backend.hpp"
 #include "AutoModel/model_frontend.hpp"
+#include "AutoModel/modeling_gemma4_12b.hpp"
+#include "AutoModel/modeling_gemma4_moe.hpp"
 #include "AutoModel/modeling_qwen3_asr.hpp"
 #include "base64.hpp"
 #include "lodepng/lodepng.h"
+#include "cohere_asr/modeling_cohere_asr.hpp"
 #include "whisper/modeling_whisper.hpp"
-#include "diffusion/engine.hpp"
+#include "diffusion/engine/engine.hpp"
+#include "diffusion/engine/gguf_models.hpp"
+#include "diffusion/engine/tensor_source.hpp"
+#include "diffusion/engine/transformer_pack.hpp"
+#include "diffusion/asr/asr.hpp"
+#include "diffusion/common/gguf.hpp"
+#include "diffusion/common/npu_lm_set.hpp"
+#include "diffusion/common/npu_lock.hpp"
+#include "diffusion/music/music.hpp"
+#include "diffusion/music/music_acemusic_npu.hpp"
+#include "diffusion/music/music_heartmula_npu.hpp"
+#include "diffusion/music/music_yue2_npu.hpp"
+#include "diffusion/speech/speech.hpp"
+#include "diffusion/speech/speech_impl.hpp"
+#include "diffusion/image/upscaler.hpp"
 #include "flm_state_api.h"
 #include "model_list.hpp"
 #include "tokenizer/tokenizer.hpp"
@@ -20,6 +39,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -27,7 +47,9 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <sstream>
 #include <string>
@@ -35,14 +57,18 @@
 
 #include <windows.h>
 
+#include "diffusion/common/read_ahead.hpp"
+
 // The saved-state table each engine library exports (flm_state_api.h); an engine without one is not listed.
 #define SF_STATE_LOOKUP(name) extern "C" const flm_state_api* name(void* engine)
 SF_STATE_LOOKUP(gemma_npu_state_api);
 SF_STATE_LOOKUP(gemma_text_npu_state_api);
 SF_STATE_LOOKUP(gemma4_12b_npu_state_api);
+SF_STATE_LOOKUP(gemma4_moe_npu_state_api);
 SF_STATE_LOOKUP(gemma4e_npu_state_api);
 SF_STATE_LOOKUP(gemma4e_dflash_state_api);
 SF_STATE_LOOKUP(gemma4e_dflash_flash_state_api);
+SF_STATE_LOOKUP(flint_npu_state_api);
 SF_STATE_LOOKUP(gpt_oss_npu_state_api);
 SF_STATE_LOOKUP(hy_mem_npu_state_api);
 SF_STATE_LOOKUP(inkling2_npu_state_api);
@@ -54,6 +80,7 @@ SF_STATE_LOOKUP(minicpm_ocr_state_api);
 SF_STATE_LOOKUP(minicpm_v_4_7_state_api);
 SF_STATE_LOOKUP(minicpm_v_4_7_bf16_state_api);
 SF_STATE_LOOKUP(minicpm_v_4_7_moe_state_api);
+SF_STATE_LOOKUP(muse_glimmer_npu_state_api);
 SF_STATE_LOOKUP(nanbeige_npu_state_api);
 SF_STATE_LOOKUP(phi4_npu_state_api);
 SF_STATE_LOOKUP(qwen2_npu_state_api);
@@ -64,87 +91,187 @@ SF_STATE_LOOKUP(qwen3_5vl_state_api);
 SF_STATE_LOOKUP(qwen3_6_moe_state_api);
 SF_STATE_LOOKUP(qwen3_8mtp_state_api);
 SF_STATE_LOOKUP(qwen4_moe_state_api);
+SF_STATE_LOOKUP(sweep_next_edit_npu_state_api);
 #undef SF_STATE_LOOKUP
 
 namespace {
 
 thread_local std::string g_last_error;
 
+// The tokenizers library ends the process for a text that is not UTF-8: every text of a caller is checked before.
+bool is_utf8(const std::string& text) {
+    return text.empty() || MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text.data(), static_cast<int>(text.size()), nullptr, 0) != 0;
+}
+
+// A text's tokens for the models in one GGUF file (speech, speech recognition, music).
+std::vector<int32_t> tokens_of(tokenizers::Tokenizer& tokenizer, const std::string& text) {
+    if (!is_utf8(text)) throw std::invalid_argument("the text contains invalid UTF-8");
+    const std::vector<int> ids = tokenizer.Encode(text);
+    return {ids.begin(), ids.end()};
+}
+
+// Why no loader of this library takes a GGUF file (or a folder of exactly one and no bundle), "" when the path is not
+// one: the reason of the reader whose model family the file is (speech, speech recognition, or the generation models:
+// Stable Audio 3, ACE-Step 1.5 base, MOSS-SoundEffect v2), else what the file's header says it is. A file every
+// reader turns away as "not mine" gets its architecture and family named.
+// The GGUF file a path is (the file, or the one GGUF of a folder without a bundle), else empty
+std::filesystem::path gguf_file_of(const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path file = path;
+    if (fs::is_directory(path, ec)) {
+        if (fs::exists(path / open_diffusion::ModelFiles::kConfigFile, ec) || fs::exists(path / "bundle.json", ec)) return {};
+        int n = 0;
+        for (const auto& e : fs::directory_iterator(path, ec))
+            if (e.is_regular_file(ec) && e.path().extension() == ".gguf") {
+                file = e.path();
+                ++n;
+            }
+        if (n != 1) return {};
+    } else if (!fs::is_regular_file(path, ec)) {
+        return {};
+    }
+    char magic[4] = {};
+    std::ifstream s(file, std::ios::binary);
+    s.read(magic, 4);
+    return s && std::memcmp(magic, "GGUF", 4) == 0 ? file : fs::path();
+}
+
+// Why a GGUF file a reader takes cannot be loaded all the same, "" when it can: tensors quantized in a type gguf.hpp
+// does not read (Q4_K and the other block quantizations but Q8_0). Integer and float64 tensors are let through (a
+// model's index tables; the readers name a tensor they cannot use when they load it).
+std::string gguf_unread(const std::filesystem::path& path) {
+    const std::filesystem::path file = gguf_file_of(path);
+    if (file.empty()) return "";
+    static const std::map<uint32_t, const char*> names = {
+        {2, "Q4_0"}, {3, "Q4_1"}, {6, "Q5_0"}, {7, "Q5_1"}, {9, "Q8_1"}, {10, "Q2_K"}, {11, "Q3_K"}, {12, "Q4_K"}, {13, "Q5_K"},
+        {14, "Q6_K"}, {15, "Q8_K"}, {16, "IQ2_XXS"}, {17, "IQ2_XS"}, {18, "IQ3_XXS"}, {19, "IQ1_S"}, {20, "IQ4_NL"}, {21, "IQ3_S"},
+        {22, "IQ2_S"}, {23, "IQ4_XS"}, {29, "IQ1_M"}, {34, "TQ1_0"}, {35, "TQ2_0"}, {39, "MXFP4"}};
+    const open_diffusion::gguf::File g(file, true);
+    std::map<uint32_t, size_t> count;
+    std::string first;
+    for (const std::string& n : g.tensor_names()) {
+        const uint32_t t = g.tensor(n).type;
+        const bool read = t == 0 || t == 1 || t == 2 || t == 8 || t == 30 || (t >= 24 && t <= 28);
+        if (read) continue;
+        if (count.empty()) first = n;
+        ++count[t];
+    }
+    if (count.empty()) return "";
+    std::string kinds;
+    for (const auto& [t, c] : count) {
+        const auto it = names.find(t);
+        kinds += (kinds.empty() ? "" : ", ") + std::to_string(c) + " of " +
+                 (it != names.end() ? std::string(it->second) + " (GGML type " + std::to_string(t) + ")" : "GGML type " + std::to_string(t));
+    }
+    return "its tensors are quantized in a type this library does not read (" + kinds + "; " + first +
+           " the first): F32, F16, BF16, Q8_0 and Q4_0 are read, so take the model's Q8_0 (or F16 / BF16) file";
+}
+
+std::string gguf_refusal(const std::filesystem::path& path) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    fs::path file = path;
+    if (fs::is_directory(path, ec)) {
+        if (fs::exists(path / open_diffusion::ModelFiles::kConfigFile, ec) || fs::exists(path / "bundle.json", ec)) return "";
+        int n = 0;
+        for (const auto& e : fs::directory_iterator(path, ec))
+            if (e.is_regular_file(ec) && e.path().extension() == ".gguf") {
+                file = e.path();
+                ++n;
+            }
+        if (n != 1) return "";
+    } else if (!fs::is_regular_file(path, ec)) {
+        return "";
+    }
+    {
+        char magic[4] = {};
+        std::ifstream s(file, std::ios::binary);
+        s.read(magic, 4);
+        if (!s || std::memcmp(magic, "GGUF", 4) != 0) return "";
+    }
+    std::string arch, fam;
+    try {
+        const open_diffusion::gguf::File g(file, true);
+        arch = g.string_or("general.architecture", "");
+        fam = g.string_or("audiocpp.model_spec.family", "");
+    } catch (const std::exception& e) {
+        return e.what();
+    }
+    // a reader's "not mine" (its family is another's): passed over for the reader whose family it is
+    const auto not_mine = [](const std::string& w) {
+        return w.empty() || w.rfind("it is not an", 0) == 0 || w.rfind("not an audio.cpp", 0) == 0 ||
+               w.rfind("audio.cpp family ", 0) == 0 || w.rfind("the folder has", 0) == 0;
+    };
+    std::string why;
+    const auto ask = [&](auto&& is_model) {
+        std::string w;
+        try {
+            is_model(w);
+        } catch (const std::exception& e) {
+            w = e.what();
+        }
+        if (why.empty() && !not_mine(w)) why = w;
+    };
+    ask([&](std::string& w) { open_diffusion::speech::is_model(path, nullptr, &w); });
+    ask([&](std::string& w) { open_diffusion::asr::is_model(path, nullptr, &w); });
+    ask([&](std::string& w) { open_diffusion::music::is_model(path, nullptr, &w); });
+    ask([&](std::string& w) { open_diffusion::gguf_models::is_model(path, nullptr, nullptr, &w); });
+    if (why.empty()) {
+        if (arch == "audiocpp")
+            why = "it is audio.cpp's " + (fam.empty() ? std::string("GGUF file of no model family") : "\"" + fam + "\" model") +
+                  ", which this library does not run";
+        else
+            why = "it is a GGUF file of " + (arch.empty() ? std::string("no named architecture") : "\"" + arch + "\"") +
+                  ", not one of the models this library runs from a GGUF file";
+    }
+    return why;
+}
+
+
 int fail(int code, const std::string& message) {
     g_last_error = message;
     return code;
 }
 
-// One NPU job at a time across the processes that use this library, by a named mutex of the session. Two hardware
-// contexts with commands in flight at once time each other out in the driver (ERT_CMD_STATE_TIMEOUT): a chat in
-// one process while another transcribes or makes an image. Every call that runs the NPU, or opens or closes a
-// context, holds the lock, so the calls of the processes take turns: a token between two steps of an image. A
-// thread can take it more than once, and a process that ended while it held the lock does not block the others.
-class npu_lock {
-public:
-    npu_lock() : held_(acquire()) {}
-    ~npu_lock() {
-        if (held_) ReleaseMutex(handle());
-    }
-    npu_lock(const npu_lock&) = delete;
-    npu_lock& operator=(const npu_lock&) = delete;
+// One NPU job at a time across the processes that use this library: the lock of npu_lock.hpp, which the engines that
+// run the NPU by token steps take themselves.
+using open_diffusion::npu_lock;
 
-    // Lets a call that is waiting in another process run before this one goes on: the mutex goes to the thread
-    // that has waited longest.
-    void yield() {
-        if (!held_) return;
-        ReleaseMutex(handle());
-        held_ = acquire();
-    }
-
-private:
-    static HANDLE handle() {
-        static const HANDLE mutex = [] {
-            const HANDLE made = CreateMutexW(nullptr, FALSE, L"Local\\StrixFlow-npu");
-            // said once: the calls then run without the lock, and other processes' NPU jobs may time out against them
-            if (made == nullptr)
-                std::fprintf(stderr, "StrixFlow: the NPU lock could not be made (error %lu); calls run without it\n",
-                             GetLastError());
-            return made;
-        }();
-        return mutex;
-    }
-
-    static bool acquire() {
-        if (handle() == nullptr) return false;
-        const DWORD result = WaitForSingleObject(handle(), INFINITE);
-        return result == WAIT_OBJECT_0 || result == WAIT_ABANDONED;
-    }
-
-    bool held_;
-};
-
-// AutoModel keeps tokenizer, engine and sizes protected. A using-declaration in a derived class makes the
-// member pointers nameable (&Access::lm_engine has type `causal_lm* AutoModel::*`), which is all that is needed:
-// no object of this class is ever made.
-struct Access : AutoModel {
-    using AutoModel::backend_;
-    using AutoModel::bos_token_id;
-    using AutoModel::chat_tmpl;
-    using AutoModel::eos_token_ids;
-    using AutoModel::history_media_;
-    using AutoModel::last_token;
-    using AutoModel::is_model_loaded;
-    using AutoModel::lm_engine;
-    using AutoModel::MAX_L;
-    using AutoModel::tokenizer;
-    using AutoModel::total_tokens;
-    using AutoModel::token_history;
-    using AutoModel::checkpoint_his;
-};
-
-template <typename T>
-T& member(AutoModel& model, T AutoModel::* pointer) {
-    return model.*pointer;
-}
+// The language models that step on the NPU (npu_lm_set.hpp) open it as every model's load here does.
+const bool g_lm_device = (open_diffusion::npu_lm::set_device([]() -> const flm_rt::device* {
+                              return utils::require_npu_device(nullptr, "performance");
+                          }),
+                          true);
 
 } // namespace
 
+// The context at the end of a chat prompt, kept for the next turn to go back to (sf_chat_prefill): the length and
+// sliding-window rings of the engine as a saved state without rows (the rows before it stay in the engine), and what
+// FastFlowLM tracked of the conversation there.
+struct turn_point_t {
+    const flm_state_api* api = nullptr;
+    flm_state* state = nullptr;
+    std::vector<int> history;
+    std::optional<std::vector<prompt_media_t>> media;
+
+    turn_point_t() = default;
+    turn_point_t(const turn_point_t&) = delete;
+    turn_point_t& operator=(const turn_point_t&) = delete;
+    ~turn_point_t() { drop(); }
+
+    bool valid() const { return state != nullptr; }
+
+    void drop() {
+        if (state != nullptr) api->state_free(state);
+        state = nullptr;
+        history.clear();
+        media.reset();
+    }
+};
+
+// AutoModel keeps tokenizer, engine and sizes protected; the host_* accessors are the patch our FastFlowLM branch
+// adds to it (README, Build).
 struct sf_model {
     flm::frontend::FrontendPtr frontend;
     std::string model_path;
@@ -155,12 +282,13 @@ struct sf_model {
     std::vector<int32_t> preamble; // the tokens sf_chat_prefill ran after the prompt
     bool chat_mode = false;        // FastFlowLM tracks the conversation: sf_decode keeps its history in step
     bool restore_valid = false;    // the engine checkpoint belongs to the conversation FastFlowLM tracks
+    turn_point_t turn;             // where the next chat turn goes back to (Gemma 4 12B and 26B A4B); freed before the frontend
 
     AutoModel& model() { return *frontend; }
-    causal_lm* engine() { return member(model(), &Access::lm_engine); }
-    Tokenizer* tokenizer() { return member(model(), &Access::tokenizer).get(); }
-    uint32_t& capacity() { return member(model(), &Access::MAX_L); }
-    flm::backend::ModelBackend* backend() { return member(model(), &Access::backend_).get(); }
+    causal_lm* engine() { return model().host_engine(); }
+    Tokenizer* tokenizer() { return model().host_tokenizer(); }
+    uint32_t& capacity() { return model().host_max_length(); }
+    flm::backend::ModelBackend* backend() { return model().host_backend(); }
 };
 
 struct sf_saved_state {
@@ -173,8 +301,11 @@ struct sf_saved_state {
     bool chat_mode = false;
 };
 
+// A speech recognition model with an engine of its own: Whisper, or Cohere Transcribe (the family of its
+// model_list.json entry says which).
 struct sf_whisper {
     std::unique_ptr<Whisper> engine;
+    std::unique_ptr<CohereASR> cohere;
 };
 
 // A tokenizer read from a file of any name: FastFlowLM's Tokenizer opens <folder>\tokenizer.json only. It encodes as
@@ -194,6 +325,25 @@ struct sf_image {
     std::unique_ptr<Tokenizer> tokenizer;
     std::unique_ptr<NamedTokenizer> t5;     // a model with its own text encoder (Anima): its second tokenizer
     std::unique_ptr<open_diffusion::Engine> engine;
+    std::unique_ptr<open_diffusion::speech::Model> speech;   // a speech model (no engine): interface 14
+    std::unique_ptr<open_diffusion::asr::Model> asr;         // a speech recognizer of our own: interface 14
+    std::unique_ptr<open_diffusion::music::Model> music;     // a music model with a language model, on the CPU: interface 14
+};
+
+namespace {
+
+// The refusal of an engine call for a handle without an engine: its kind and the functions it takes.
+std::string no_engine(const sf_image& h) {
+    if (h.asr) return "The model is a speech recognizer: sf_asr_*";
+    if (h.music) return "The model is a music model: sf_audio_*";
+    return "The model is a speech model: sf_speech_*";
+}
+
+}  // namespace
+
+// An image upscaler (RRDBNet) on the NPU: diffusion\image\upscaler.hpp.
+struct sf_upscaler {
+    std::unique_ptr<open_diffusion::Upscaler> upscaler;
 };
 
 namespace {
@@ -205,8 +355,10 @@ namespace {
 // It is false for:
 //   gemma4e, gemma4e-dflash, minicpm5, hy-memory         crash in update_max_length
 //   gpt-oss, gemma3-text                                 clear the context
-//   the flash and single-turn families                   fixed context
+//   the flash and single-turn families (sweep-next-edit) fixed context
 //   draft variants (qwen3.5-dflash2, lfm3-dspark, ...), minicpm-v-4.7-moe   not run
+//   FastFlowLM 1.0.17's gemma4-moe, flint1.1, muse-glimmer1.5   not run (18 to 24 GB each)
+// Bonsai's engine exports no state table: it is not listed, so its context neither grows nor is saved.
 struct llm_family_t {
     const char* family;
     const flm_state_api* (*state_api)(void*);
@@ -226,6 +378,8 @@ const llm_family_t* find_llm_family(const nlohmann::json& model_info) {
         {"qwen3vl", qwen3vl_npu_state_api, true},
         {"qwen3.5", qwen3_5vl_state_api, true},
         {"qwen3.5-dflash2", qwen3_5vl_state_api, false},
+        {"ornith1.5", qwen3_5vl_state_api, true},   // survey, FastFlowLM 1.0.17
+        {"ornith1.5-dflash", qwen3_5vl_state_api, false},
         {"minicpm-v-4.7", minicpm_v_4_7_state_api, true},
         {"minicpm-ocr", minicpm_ocr_state_api, true},
         {"minicpm-v-4.7-moe", minicpm_v_4_7_moe_state_api, false},
@@ -239,6 +393,7 @@ const llm_family_t* find_llm_family(const nlohmann::json& model_info) {
         {"gemma4e-dflash", gemma4e_dflash_state_api, false},
         {"gemma4e-dflash-flash", gemma4e_dflash_flash_state_api, false},
         {"gemma4-12b", gemma4_12b_npu_state_api, true},
+        {"gemma4-moe", gemma4_moe_npu_state_api, false},
         {"hy-memory", hy_mem_npu_state_api, false},
         {"inkling-2", inkling2_npu_state_api, true},
         {"inkling-2-dflash2", inkling2_npu_state_api, false},
@@ -248,10 +403,14 @@ const llm_family_t* find_llm_family(const nlohmann::json& model_info) {
         {"lfm3", lfm3_npu_state_api, true},
         {"lfm3-dspark", lfm3_npu_state_api, false},
         {"minicpm5", minicpm5_moe_npu_state_api, false},
+        {"flint1.1", flint_npu_state_api, false},
+        {"muse-glimmer1.5", muse_glimmer_npu_state_api, false},
+        {"muse-glimmer1.5-dflash2", muse_glimmer_npu_state_api, false},
         {"qwen4", qwen4_moe_state_api, true},
         {"qwen4-dflash2", qwen4_moe_state_api, false},
         {"nanbeige", nanbeige_npu_state_api, true},
         {"phi4", phi4_npu_state_api, true},
+        {"sweep-next-edit", sweep_next_edit_npu_state_api, false},
     };
     std::string family;
     try {
@@ -331,6 +490,7 @@ int finish_load(std::unique_ptr<sf_model> handle, int context_length, sf_model**
     // No prefix slots: they keep copies of whole contexts in host memory. The conversation is resumed from the
     // engine's own checkpoint, and the caller moves it with sf_state_save / sf_state_load.
     handle->frontend->set_prefix_limits(-1, 0);
+    const open_diffusion::ReadAhead ahead(handle->model_path, ".q4nx", "model.q4nx");
     handle->frontend->load_model(handle->model_path, handle->model_info, context_length > 0 ? context_length : -1, false, "");
     if (handle->engine() == nullptr) return fail(SF_ERR_LOAD, "The model loaded without an engine");
     try {
@@ -352,6 +512,11 @@ struct api_error : std::runtime_error {
 // Throws SF_ERR_ARGUMENT with `problem` unless it is empty.
 void check_argument(const std::string& problem) {
     if (!problem.empty()) throw api_error(SF_ERR_ARGUMENT, problem);
+}
+
+// Throws SF_ERR_ARGUMENT for a caller's text (or NULL) that is not UTF-8.
+void check_text(const char* text) {
+    if (text != nullptr && !is_utf8(text)) throw api_error(SF_ERR_ARGUMENT, "The text contains invalid UTF-8");
 }
 
 // The model's engine; SF_ERR_LOAD when it has none (an sf_engine_recreate that failed left the handle without one).
@@ -418,6 +583,84 @@ int find_trimmed_tail(const std::vector<int>& history, const std::vector<int>& r
         if (std::equal(rendered.end() - trimmed - window, rendered.end() - trimmed, history.end() - window)) return trimmed;
     }
     return 0;
+}
+
+// Gemma 4 12B and 26B A4B: their generate() opens every reply with the thought channel when thinking is off (empty, as
+// the template writes it), after a tool result too, where the prompt does not end with it. The next turn's prompt
+// leaves it out, and a reply's thought as well, so the context after a reply is never a prefix of the next prompt.
+bool opens_thought_channel(AutoModel& frontend) {
+    return dynamic_cast<Gemma4_12B*>(&frontend) != nullptr || dynamic_cast<Gemma4_Moe*>(&frontend) != nullptr;
+}
+
+// The media of a history that lie within its first `length` tokens.
+std::vector<prompt_media_t> media_within(const std::optional<std::vector<prompt_media_t>>& media, size_t length) {
+    std::vector<prompt_media_t> within;
+    if (media) {
+        for (const prompt_media_t& m : *media) {
+            if (m.end <= length) within.push_back(m);
+        }
+    }
+    return within;
+}
+
+bool same_media(const std::vector<prompt_media_t>& a, const std::vector<prompt_media_t>& b) {
+    return std::equal(a.begin(), a.end(), b.begin(), b.end(), [](const prompt_media_t& x, const prompt_media_t& y) {
+        return x.kind == y.kind && x.begin == y.begin && x.end == y.end && x.hash == y.hash;
+    });
+}
+
+// Keeps the context as it is at the end of a prompt (model->turn), before the reply is generated. No point without a
+// state table: the next turn then prefills as the frontend decides.
+void take_turn_point(sf_model* model) {
+    turn_point_t& point = model->turn;
+    point.drop();
+    const flm_state_api* api = model->state_api;
+    if (api == nullptr) return;
+    causal_lm* engine = model->engine();
+    const int length = engine->get_current_context_length();
+    flm_state* state = api->state_new(engine);
+    if (state == nullptr) return;
+    // No rows: the ones before the point stay in the engine as long as the conversation runs on from it
+    if (api->state_read(engine, state, length) != length) {
+        api->state_free(state);
+        return;
+    }
+    point.api = api;
+    point.state = state;
+    point.history = model->model().host_token_history();
+    point.media = model->model().host_history_media();
+}
+
+// Puts the context back to the end of the last prompt (model->turn) when the engine still holds that conversation up
+// to there, its reply after it. Returns whether it did; the point is used once.
+bool return_to_turn_point(sf_model* model) {
+    turn_point_t& point = model->turn;
+    if (!point.valid()) return false;
+    AutoModel& frontend = model->model();
+    causal_lm* engine = model->engine();
+    std::vector<int>& history = frontend.host_token_history();
+    const size_t length = point.history.size();
+    // The same conversation: a state loaded or a context grown since keeps it, anything else does not
+    const bool held = history.size() >= length && std::equal(point.history.begin(), point.history.end(), history.begin()) &&
+                      static_cast<size_t>(engine->get_current_context_length()) >= length &&
+                      same_media(media_within(point.media, length), media_within(frontend.host_history_media(), length));
+    if (!held) {
+        point.drop();
+        return false;
+    }
+    const int written = point.api->state_write(engine, point.state);
+    if (written != static_cast<int>(length)) {
+        // The engine's rows are not known now
+        point.drop();
+        frontend.clear_context();
+        return false;
+    }
+    history = point.history;
+    frontend.host_history_media() = point.media;
+    frontend.host_total_tokens() = static_cast<uint32_t>(written);
+    model->logits = buffer<bf16>();
+    point.drop();
+    return true;
 }
 
 // The prompt of an image as its model reads it: the bundle's template around the text, tokenized as written (the
@@ -507,6 +750,38 @@ bool blank(const char* s) {
     return true;
 }
 
+// An ACE-Step task's instruction (pipeline_ace_step.py TASK_INSTRUCTIONS and _get_task_instruction): the track names
+// upper case, a complete's classes joined by " | " (track: '|' or ',' separated). text2music's is the bundle's.
+std::string acestep_instruction(int task, const char* track, const std::string& text2music) {
+    std::vector<std::string> names;
+    std::string cur;
+    const std::string t = track != nullptr ? track : "";
+    for (size_t i = 0; i <= t.size(); ++i) {
+        const char c = i < t.size() ? t[i] : '|';
+        if (c == '|' || c == ',') {
+            const size_t a = cur.find_first_not_of(" \t"), b = cur.find_last_not_of(" \t");
+            if (a != std::string::npos) names.push_back(cur.substr(a, b - a + 1));
+            cur.clear();
+        } else {
+            cur += static_cast<char>(c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c);
+        }
+    }
+    std::string joined;
+    for (size_t i = 0; i < names.size(); ++i) joined += (i ? " | " : "") + names[i];
+    switch (task) {
+    case SF_AUDIO_REPAINT: return "Repaint the mask area based on the given conditions:";
+    case SF_AUDIO_COVER: return "Generate audio semantic tokens based on the given conditions:";
+    case SF_AUDIO_EXTRACT:
+        return names.empty() ? "Extract the track from the audio:" : "Extract the " + names.front() + " track from the audio:";
+    case SF_AUDIO_LEGO:
+        return names.empty() ? "Generate the track based on the audio context:"
+                             : "Generate the " + names.front() + " track based on the audio context:";
+    case SF_AUDIO_COMPLETE:
+        return names.empty() ? "Complete the input track:" : "Complete the input track with " + joined + ":";
+    default: return text2music;
+    }
+}
+
 // An ACE-Step string's ids as the pipeline's tokenizer(text, truncation=True, max_length) gives them: the text's
 // tokens (its <|endoftext|> is the special token) cut to max_tokens - 1, then the post-processor's eos_id.
 std::vector<int32_t> acestep_text_ids(Tokenizer& tokenizer, const std::string& text, size_t max_tokens, int eos_id) {
@@ -568,6 +843,13 @@ std::vector<int32_t> prompt_ids(sf_image& image, const char* prompt, bool cut, b
         return ids;
     }
     std::vector<int> ids;
+    if (edit && engine.edit_prompt_alone()) {
+        // Qwen-Image 2.1's edit: the prompt alone (" " for none, as the pipeline has it), which the engine puts after
+        // the pictures in its template (and cuts to the room it leaves)
+        ids = image.tokenizer->encode(blank(prompt) ? std::string(" ") : std::string(prompt));
+        if (cut && ids.size() > most) ids.resize(most);
+        return std::vector<int32_t>(ids.begin(), ids.end());
+    }
     const std::vector<int> suffix = engine.prompt_suffix_ids(edit);
     if (!suffix.empty()) {
         // the prefix tokenized with the text, cut to leave room for the suffix ids
@@ -596,6 +878,8 @@ std::string negative_prompt(open_diffusion::Engine& engine, const sf_sampling& s
 // Runs set_prompt for every condition of the request: the negative prompt's when it is guided, then the prompt's.
 template <typename Fn>
 void set_conditions(open_diffusion::Engine& engine, const char* prompt, const sf_sampling& s, Fn&& set_prompt) {
+    check_text(prompt);
+    check_text(s.negative_utf8);
     if (engine.guidance() != 1.f) {
         engine.condition(1);
         set_prompt(negative_prompt(engine, s).c_str());
@@ -658,7 +942,183 @@ struct release_after {
 // decoder takes most of a minute, and the callback can cancel it), any other stage once. False: the callback
 // cancelled the run.
 bool run_engine(open_diffusion::Engine& engine, npu_lock& lock, sf_image_progress_callback on_progress, void* user,
-                bool decoder_progress = false) {
+                bool decoder_progress = false);
+
+// A music model with a language model (HeartMuLa: diffusion\music\music.hpp); its parts on the NPU take the NPU lock
+// themselves. The caption is its tags, lyrics_utf8 its lyrics, seconds the most it makes (0: the model's default; the
+// song ends earlier when the model ends it), steps its codec's flow steps, sampling.guidance its language model's
+// guidance (0: the model's). The buffer rule's count is the most the request makes; on SF_OK *count is the floats made.
+// Language, bpm, key, time signature, the negative prompt and the tasks from audio are not read (SF_AUDIO_TEXT only).
+int music_generate(open_diffusion::music::Model& model, const sf_audio_request& request, sf_image_progress_callback on_progress,
+                   void* user, float* samples, int* count) {
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        open_diffusion::music::Request r;
+        r.caption = request.caption_utf8 != nullptr ? request.caption_utf8 : "";
+        r.lyrics = request.lyrics_utf8 != nullptr ? request.lyrics_utf8 : "";
+        r.language = request.language != nullptr ? request.language : "";
+        r.seconds = request.seconds;
+        r.steps = request.steps;
+        r.seed = request.seed;
+        r.guidance = request.sampling.guidance;
+        r.task = request.task;
+        // YuE2 (new in interface 14) reads track_utf8 as its planning route; no other music model reads it
+        if (model.info().model == "yue2" && request.track_utf8 != nullptr) r.route = request.track_utf8;
+        size_t bound = 0;
+        try {
+            bound = model.bound(r);
+        } catch (const std::invalid_argument& e) {
+            return fail(SF_ERR_ARGUMENT, e.what());
+        }
+        const int capacity = *count;
+        if (const int rc = check_buffer(bound, samples, count)) return rc;
+        std::vector<float> pcm;
+        try {
+            // no lock here: a model with parts on the NPU (the token steps, YuE2's acoustic stage, HeartMuLa's flow) takes it
+            // for each step and each evaluation itself, so a chat in another process gets its tokens beside a song
+            pcm = model.generate(r, [&](const char* stage, int index, int total) {
+                return on_progress == nullptr || on_progress(stage, index, total, user) == 0;
+            });
+        } catch (const open_diffusion::Cancelled&) {
+            return fail(SF_ERR_CANCELLED, "The song was cancelled");
+        } catch (const std::invalid_argument& e) {
+            return fail(SF_ERR_ARGUMENT, e.what());
+        }
+        if (pcm.size() > static_cast<size_t>(capacity))
+            return fail(SF_ERR_ENGINE, "The song is longer than its bound (" + std::to_string(pcm.size()) + " floats)");
+        std::memcpy(samples, pcm.data(), pcm.size() * sizeof(float));
+        *count = static_cast<int>(pcm.size());
+        return SF_OK;
+    });
+}
+
+// Stable Audio 3 (sf_audio_generate): the caption is the prompt (T5Gemma's tokens, no template; up to 256), the song's
+// seconds its seconds condition and its length (a source's length when seconds is 0). SF_AUDIO_COVER is its init audio:
+// the source's latents noised to cover_strength (0: 1) and the steps from there; SF_AUDIO_REPAINT its inpaint: the
+// window [repaint_start, repaint_end) made anew, the rest of the source a condition. Lyrics, language, bpm, key,
+// time signature and reference audio are not read.
+int stable_audio_generate(sf_image& model, const sf_audio_request& request, sf_image_progress_callback on_progress,
+                          void* user, float* samples, int* count) {
+    open_diffusion::Engine& engine = *model.engine;
+    using Task = open_diffusion::Engine::AudioTask;
+    if (request.task != SF_AUDIO_TEXT && request.task != SF_AUDIO_REPAINT && request.task != SF_AUDIO_COVER)
+        return fail(SF_ERR_ARGUMENT, "Unknown task " + std::to_string(request.task));
+    const bool sourced = request.task != SF_AUDIO_TEXT;
+    const Task task = request.task == SF_AUDIO_COVER ? Task::Cover : sourced ? Task::Repaint : Task::Text;
+    if (sourced && (request.source == nullptr || request.source_samples <= 0))
+        return fail(SF_ERR_ARGUMENT, "The task needs source audio");
+    if (task == Task::Cover && (request.cover_strength < 0.f || request.cover_strength > 1.f))
+        return fail(SF_ERR_ARGUMENT, "The init audio's strength is 0 to 1");
+    float seconds = request.seconds;
+    if (sourced && seconds <= 0.f)
+        seconds = static_cast<float>(request.source_samples) / static_cast<float>(engine.audio_sample_rate());
+    if (!(seconds > 0.f) || seconds > engine.audio_max_seconds() + 1e-3f)
+        return fail(SF_ERR_ARGUMENT, "Unsupported length " + std::to_string(seconds) + " s (up to " +
+                                      std::to_string(engine.audio_max_seconds()) + " s)");
+    check_argument(engine.steps_problem(request.steps));
+    set_sampling(engine, request.sampling);
+    const int frames = engine.audio_frames(seconds);
+    const size_t needed = engine.audio_floats(seconds);
+    if (const int rc = check_buffer(needed, samples, count)) return rc;
+    engine.set_audio_seconds(seconds);
+    if (task == Task::Cover) engine.set_audio_strength(request.cover_strength > 0.f ? request.cover_strength : 1.f);
+    // the source's latents and the condition, on the CPU before the NPU is taken; kept for the next song of them
+    if (sourced && on_progress != nullptr && on_progress("encode", 0, 0, user) != 0)
+        return fail(SF_ERR_CANCELLED, "The song was cancelled");
+    engine.set_audio_source(sourced ? request.source : nullptr, static_cast<size_t>(std::max(request.source_samples, 0)),
+                            task, request.repaint_start, request.repaint_end, frames);
+    const std::vector<int> tokens = model.tokenizer->encode(request.caption_utf8);
+    const std::vector<int32_t> ids(tokens.begin(), tokens.end());
+    if (on_progress != nullptr && on_progress("text", 0, 0, user) != 0) return fail(SF_ERR_CANCELLED, "The song was cancelled");
+    engine.condition(0);
+    engine.encode_text(ids, {});
+
+    npu_lock lock;
+    const release_after release{engine};
+    engine.select_audio_frames(frames, request.steps);
+    engine.condition(0);
+    engine.set_text(ids, {});
+    engine.set_noise(engine.seeded_noise(request.seed));
+
+    if (!run_engine(engine, lock, on_progress, user)) return fail(SF_ERR_CANCELLED, "The song was cancelled");
+    const std::vector<float>& audio = engine.audio();
+    if (audio.size() < needed) return fail(SF_ERR_ENGINE, "The engine returned a song of another length");
+    std::memcpy(samples, audio.data(), needed * sizeof(float));
+    return SF_OK;
+}
+
+// MOSS-SoundEffect v2 (sf_audio_generate): text to a sound effect. The caption is the prompt, with the trained duration
+// suffix " duration: <seconds, one decimal>s" (the upstream pipeline's append_duration_suffix), whitespace runs made one
+// space; sampling.negative_utf8 the negative prompt (NULL or "": the empty prompt, the pipeline's default). The steps
+// make the model's whole 30 s canvas; seconds (0.1 to 30, rounded to one decimal; 0: 10) is how much of it the decoder
+// makes: mono at 48 kHz, round(seconds x 48000) samples. Lyrics, language, bpm, key, time signature, the tasks from
+// audio and reference audio are not read (SF_AUDIO_TEXT only).
+int sound_effect_generate(sf_image& model, const sf_audio_request& request, sf_image_progress_callback on_progress,
+                          void* user, float* samples, int* count) {
+    open_diffusion::Engine& engine = *model.engine;
+    if (request.task != SF_AUDIO_TEXT) return fail(SF_ERR_ARGUMENT, "MOSS-SoundEffect v2 makes sounds from text only");
+    float seconds = request.seconds > 0.f ? request.seconds : 10.f;
+    seconds = std::round(seconds * 10.f) / 10.f;
+    if (seconds < 0.1f || seconds > engine.audio_max_seconds() + 1e-3f)
+        return fail(SF_ERR_ARGUMENT, "Unsupported length " + std::to_string(request.seconds) + " s (0.1 to " +
+                                      std::to_string(engine.audio_max_seconds()) + " s)");
+    check_argument(engine.steps_problem(request.steps));
+    set_sampling(engine, request.sampling);
+    const size_t needed = engine.audio_floats(seconds);
+    if (const int rc = check_buffer(needed, samples, count)) return rc;
+    engine.set_audio_seconds(seconds);
+    // the prompt as the pipeline's prompter cleans it (whitespace), with its duration suffix
+    const auto clean = [](const char* text) {
+        std::string out;
+        bool space = false;
+        for (const char* p = text != nullptr ? text : ""; *p; ++p) {
+            const unsigned char c = static_cast<unsigned char>(*p);
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v') {
+                space = !out.empty();
+                continue;
+            }
+            if (space) out += ' ';
+            space = false;
+            out += static_cast<char>(c);
+        }
+        return out;
+    };
+    char suffix[48];
+    std::snprintf(suffix, sizeof(suffix), " duration: %.1fs", static_cast<double>(seconds));
+    const std::string prompt = clean(request.caption_utf8) + suffix;
+    const std::string negative = clean(request.sampling.negative_utf8);
+    const size_t rows = static_cast<size_t>(engine.max_tokens());
+    const auto ids_of = [&](const std::string& text) {
+        std::vector<int32_t> ids;
+        if (text.empty()) return ids;
+        const std::vector<int> t = model.tokenizer->encode(text);
+        ids.assign(t.begin(), t.begin() + static_cast<std::ptrdiff_t>(std::min(t.size(), rows)));
+        return ids;
+    };
+    const std::vector<int32_t> ids = ids_of(prompt), negative_ids = ids_of(negative);
+    if (on_progress != nullptr && on_progress("text", 0, 0, user) != 0) return fail(SF_ERR_CANCELLED, "The sound was cancelled");
+    const int passes = engine.guidance() != 1.f ? 2 : 1;
+    for (int pass = passes - 1; pass >= 0; --pass) {
+        engine.condition(pass);
+        engine.encode_text(pass ? negative_ids : ids, {});
+    }
+
+    npu_lock lock;
+    const release_after release{engine};
+    engine.select_audio_frames(engine.audio_frames(seconds), request.steps);
+    for (int pass = passes - 1; pass >= 0; --pass) {
+        engine.condition(pass);
+        engine.set_text(pass ? negative_ids : ids, {});
+    }
+    engine.set_noise(engine.seeded_noise(request.seed));
+    if (!run_engine(engine, lock, on_progress, user)) return fail(SF_ERR_CANCELLED, "The sound was cancelled");
+    const std::vector<float>& audio = engine.audio();
+    if (audio.size() < needed) return fail(SF_ERR_ENGINE, "The engine returned a sound of another length");
+    std::memcpy(samples, audio.data(), needed * sizeof(float));
+    return SF_OK;
+}
+
+bool run_engine(open_diffusion::Engine& engine, npu_lock& lock, sf_image_progress_callback on_progress, void* user,
+                bool decoder_progress) {
     try {
         const char* reported = nullptr;
         engine.run([&](const std::string& phase, int index, int steps) {
@@ -752,7 +1212,10 @@ void sf_model_free(sf_model* model) {
 
 int sf_tokenize(sf_model* model, const char* text_utf8, int32_t* ids, int* count) {
     if (model == nullptr || text_utf8 == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
-    return guarded(SF_ERR_ENGINE, [&]() -> int { return copy_out(model->tokenizer()->encode(text_utf8), ids, count); });
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        check_text(text_utf8);
+        return copy_out(model->tokenizer()->encode(text_utf8), ids, count);
+    });
 }
 
 int sf_detokenize(sf_model* model, const int32_t* ids, int n, char* text_utf8, int* count) {
@@ -775,18 +1238,18 @@ int sf_vocab_size(sf_model* model) {
 
 int sf_bos_id(sf_model* model) {
     if (model == nullptr) return -1;
-    return member(model->model(), &Access::bos_token_id);
+    return model->model().host_bos_token_id();
 }
 
 int sf_eos_ids(sf_model* model, int32_t* ids, int* count) {
     if (model == nullptr) return fail(SF_ERR_ARGUMENT, "model is null");
-    return copy_out(member(model->model(), &Access::eos_token_ids), ids, count);
+    return copy_out(model->model().host_eos_token_ids(), ids, count);
 }
 
 int sf_chat_template(sf_model* model, char* text, int* count) {
     if (model == nullptr) return fail(SF_ERR_ARGUMENT, "model is null");
     return guarded(SF_ERR_ENGINE, [&]() -> int {
-        auto& tmpl = member(model->model(), &Access::chat_tmpl);
+        minja::chat_template* tmpl = model->model().host_chat_template();
         if (!tmpl) return fail(SF_ERR_UNSUPPORTED, "The model has no chat template");
         return copy_out(tmpl->source(), text, count);
     });
@@ -836,6 +1299,7 @@ int sf_prefill(sf_model* model, const int32_t* ids, int n, const uint16_t** logi
         }
         model->chat_mode = false;
         model->restore_valid = false;
+        model->turn.drop();
         return publish_logits(model, std::move(row), logits, n_logits);
     });
 }
@@ -850,8 +1314,8 @@ int sf_decode(sf_model* model, int32_t id, const uint16_t** logits, int* n_logit
             return fail(SF_ERR_CONTEXT_FULL, "The context is full at " + std::to_string(held) + " tokens");
         buffer<bf16> row = engine->forward(id);
         if (model->chat_mode) {
-            member(model->model(), &Access::token_history).push_back(id);
-            member(model->model(), &Access::total_tokens)++;
+            model->model().host_token_history().push_back(id);
+            model->model().host_total_tokens()++;
         }
         return publish_logits(model, std::move(row), logits, n_logits);
     });
@@ -877,6 +1341,7 @@ int sf_context_clear(sf_model* model) {
         model->logits = buffer<bf16>();
         model->chat_mode = false;
         model->restore_valid = false;
+        model->turn.drop();
         return SF_OK;
     });
 }
@@ -895,6 +1360,7 @@ int sf_context_truncate(sf_model* model, int length) {
             engine->set_context_length(length);
         }
         model->logits = buffer<bf16>();
+        model->turn.drop();
         return engine->get_current_context_length();
     });
 }
@@ -939,7 +1405,7 @@ int sf_engine_recreate(sf_model* model, int capacity) {
         model->logits = buffer<bf16>();
         model->chat_mode = false;
         model->restore_valid = false;
-        member(model->model(), &Access::is_model_loaded) = false;
+        model->model().host_model_loaded() = false;
         model->frontend->load_model(model->model_path, model->model_info, capacity, false, "");
         if (model->engine() == nullptr) return fail(SF_ERR_LOAD, "The model reloaded without an engine");
         model->state_api = find_state_api(model->model_info, model->engine());
@@ -1000,9 +1466,9 @@ int sf_state_save(sf_model* model, int from, sf_saved_state** out) {
         sf_saved_state* saved = new sf_saved_state();
         saved->api = api;
         saved->state = state;
-        saved->history = member(model->model(), &Access::token_history);
-        saved->media = member(model->model(), &Access::history_media_);
-        saved->total_tokens = member(model->model(), &Access::total_tokens);
+        saved->history = model->model().host_token_history();
+        saved->media = model->model().host_history_media();
+        saved->total_tokens = model->model().host_total_tokens();
         saved->chat_mode = model->chat_mode;
         *out = saved;
         return length;
@@ -1018,10 +1484,10 @@ int sf_state_load(sf_model* model, const sf_saved_state* state) {
         const int length = model->state_api->state_write(live_engine(model), state->state);
         if (length < 0) return fail(SF_ERR_ENGINE, "state_write refused the state");
         // The conversation FastFlowLM tracked goes back with the rows, its checkpoint does not
-        member(model->model(), &Access::token_history) = state->history;
-        member(model->model(), &Access::history_media_) = state->media;
-        member(model->model(), &Access::total_tokens) = state->total_tokens;
-        member(model->model(), &Access::checkpoint_his).clear();
+        model->model().host_token_history() = state->history;
+        model->model().host_history_media() = state->media;
+        model->model().host_total_tokens() = state->total_tokens;
+        model->model().host_checkpoint_history().clear();
         model->chat_mode = state->chat_mode;
         model->restore_valid = false;
         model->logits = buffer<bf16>();
@@ -1055,6 +1521,8 @@ void sf_state_free(sf_saved_state* state) {
     delete state;
 }
 
+// These throw, which the compiler takes functions of C linkage not to do (/EHsc)
+extern "C++" {
 namespace {
 
 // A refused buffer, the caller's error.
@@ -1152,6 +1620,7 @@ std::vector<uint8_t> audio_bytes(const sf_media* audio) {
 }
 
 } // namespace
+} // extern "C++"
 
 int sf_chat_prefill(sf_model* model, const char* request_json, const sf_media* media, int media_count,
                      sf_cancel_callback is_cancelled, void* user, sf_chat_result* result) {
@@ -1201,10 +1670,16 @@ int sf_chat_prefill(sf_model* model, const char* request_json, const sf_media* m
             if (seed > 0) frontend.set_seed(static_cast<uint64_t>(seed));
         }
 
+        // A model whose reply the next prompt writes otherwise than it ran (Gemma 4 12B and 26B A4B) goes back to the end
+        // of the last prompt, which the new one starts with: only the reply and the new turn are prefilled
+        const bool thought_channel = opens_thought_channel(frontend);
+        const bool returned = thought_channel && return_to_turn_point(model);
+        model->turn.drop();
+
         // Prompt: template, media and prefill are the frontend's own
         chat_meta_info_t meta;
         meta.max_prefill_len = model->max_prefill_len;
-        meta.restore_allowed = model->restore_valid;
+        meta.restore_allowed = model->restore_valid && !returned;
         lm_uniform_input_t input;
         input.messages = request["messages"];
         input.tools = tools;
@@ -1238,26 +1713,32 @@ int sf_chat_prefill(sf_model* model, const char* request_json, const sf_media* m
         // here on but the context being full leaves a context the history does not describe, so it is cleared.
         try {
             causal_lm* engine = live_engine(model);
-            std::vector<int>& history = member(frontend, &Access::token_history);
+            std::vector<int>& history = frontend.host_token_history();
             const std::vector<int> rendered = model->tokenizer()->encode(frontend.apply_chat_template(request["messages"], tools, false));
             const int trimmed = find_trimmed_tail(history, rendered);
-            if (trimmed > 0) {
-                if (static_cast<uint32_t>(engine->get_current_context_length() + trimmed) >= model->capacity()) {
+            std::vector<int> preamble(rendered.end() - trimmed, rendered.end());
+            // Thinking off, the reply opens with the empty thought channel, after a tool result too (as generate() does)
+            if (thought_channel && !frontend.thinking_enabled() && !flm::gemma4_ends_with_empty_thought(preamble)) {
+                preamble.insert(preamble.end(), {flm::kGemma4ChannelBegin, flm::kGemma4ThoughtToken, flm::kGemma4NewlineToken, flm::kGemma4ChannelEnd});
+            }
+            if (thought_channel) take_turn_point(model);
+            if (!preamble.empty()) {
+                const int count = static_cast<int>(preamble.size());
+                if (static_cast<uint32_t>(engine->get_current_context_length() + count) >= model->capacity()) {
                     // The prompt ran and is in the history; what follows it does not fit. The context is consistent:
                     // grow it and call again, the prompt is then found in the context.
                     result->prompt_tokens = static_cast<int>(rendered.size());
                     return fail(SF_ERR_CONTEXT_FULL, "The prompt does not fit in the context length of " + std::to_string(model->capacity()) + " tokens");
                 }
-                std::vector<int> preamble(rendered.end() - trimmed, rendered.end());
                 buffer<bf16> row = engine->prefill(preamble, nullptr);
                 history.insert(history.end(), preamble.begin(), preamble.end());
-                member(frontend, &Access::total_tokens) += static_cast<uint32_t>(trimmed);
+                frontend.host_total_tokens() += static_cast<uint32_t>(count);
                 model->preamble.assign(preamble.begin(), preamble.end());
                 publish_logits(model, std::move(row), &result->logits, &result->logit_count);
                 result->preamble = model->preamble.data();
-                result->preamble_count = trimmed;
+                result->preamble_count = count;
             } else {
-                result->first_token = member(frontend, &Access::last_token);
+                result->first_token = frontend.host_last_token();
                 // A template that opens the thinking block itself leaves the response to start inside it
                 const size_t tail = std::min<size_t>(rendered.size(), 8);
                 const std::string text = model->tokenizer()->decode(std::vector<int>(rendered.end() - tail, rendered.end()));
@@ -1288,6 +1769,7 @@ int sf_transcribe(sf_model* model, const sf_media* audio, const char* language, 
     Qwen3_ASR* recognizer = dynamic_cast<Qwen3_ASR*>(model->frontend.get());
     if (recognizer == nullptr) return fail(SF_ERR_UNSUPPORTED, "The model does not transcribe speech");
     return guarded(SF_ERR_ENGINE, [&]() -> int {
+        for (const char* text : {language, context}) check_text(text);
         const std::vector<uint8_t> bytes = audio_bytes(audio);
         npu_lock lock;
         const std::string language_name = language != nullptr ? language : "";
@@ -1319,6 +1801,24 @@ int sf_whisper_load(const char* model_path, const char* model_info_json, sf_whis
     *out = nullptr;
     return guarded(SF_ERR_LOAD, [&]() -> int {
         std::string problem;
+        const auto info = nlohmann::ordered_json::parse(model_info_json);
+        const std::string family = info.contains("details") ? info.at("details").value("family", std::string()) : std::string();
+        // FastFlowLM 1.0.17's Parakeet-TDT engine (parakeet-tdt-v2, -v3) is not wrapped here: Parakeet TDT runs from its
+        // GGUF file (sf_image_load, sf_asr_transcribe)
+        if (flm::is_engine_asr_family(family) && family != "cohere-transcribe2")
+            return fail(SF_ERR_UNSUPPORTED, "FastFlowLM's " + family + " engine is not run by this library: load the model's GGUF "
+                                            "file with sf_image_load and transcribe with sf_asr_transcribe");
+        if (family == "cohere-transcribe2") {
+            // Cohere Transcribe: the checkpoint as Cohere publishes it, its kernels in the model's xclbin folder
+            if (find_missing_file(model_path, {"config.json", "tokenizer.json", "model.safetensors", "alignment_tokenizer/tokenizer.json"}, problem)) return fail(SF_ERR_LOAD, problem);
+            const std::string folder = info.value("xclbin_folder", info.value("name", std::string()));
+            npu_lock lock;
+            auto handle = std::make_unique<sf_whisper>();
+            handle->cohere = std::make_unique<CohereASR>(utils::require_npu_device(nullptr, "performance"), false);
+            handle->cohere->load_model(model_path, utils::path_join(utils::find_xclbin_path(), "xclbins", folder));
+            *out = handle.release();
+            return SF_OK;
+        }
         if (find_missing_file(model_path, {"config.json", "tokenizer.json", "tokenizer_config.json", "model.q4nx"}, problem)) return fail(SF_ERR_LOAD, problem);
         npu_lock lock;
         auto handle = std::make_unique<sf_whisper>();
@@ -1341,8 +1841,19 @@ int sf_whisper_transcribe(sf_whisper* whisper, const sf_media* audio, const char
                            const char* prompt, int timestamps, char* text, int* count) {
     if (whisper == nullptr || audio == nullptr) return fail(SF_ERR_ARGUMENT, "bad argument");
     return guarded(SF_ERR_ENGINE, [&]() -> int {
+        for (const char* text : {language, prompt}) check_text(text);
         std::vector<uint8_t> bytes = audio_bytes(audio);
         npu_lock lock;
+        if (whisper->cohere) {
+            // no prompt and no time marks in the text: the model takes a language (or detects it) and nothing else
+            const std::string code = language != nullptr ? language : "";
+            if (!code.empty() && !whisper->cohere->has_language(code)) return fail(SF_ERR_ARGUMENT, "The model has no language '" + code + "'");
+            try {
+                return copy_out(whisper->cohere->transcribe(bytes, code, false).text, text, count);
+            } catch (const CohereASR::undecodable_audio&) {
+                return fail(SF_ERR_ARGUMENT, "The audio could not be read");
+            }
+        }
         if (!whisper->engine->load_audio(bytes)) return fail(SF_ERR_ARGUMENT, "The audio could not be read");
         std::ostringstream sink;
         const auto transcript = whisper->engine->generate(Whisper::e_transcribe, true, timestamps != 0, sink,
@@ -1359,6 +1870,14 @@ int sf_image_load_memory(const char* model_path, const char* kernels_path, int m
     return sf_image_load_paths(model_path, kernels_path, nullptr, 0, memory, out);
 }
 
+// The image, audio or video model of a model folder's files (its kernel set, its tokenizers, the engine on the NPU).
+// It throws (a missing file, a fingerprint that differs), which the compiler takes functions of C linkage not to do
+// (/EHsc): its caller would be unwound with the wrong clean-up, so it has C++ linkage, here and where it is defined
+extern "C++" {
+static int load_model_files(const std::shared_ptr<const open_diffusion::ModelFiles>& files, const char* model_path,
+                            const char* kernels_path, int memory, sf_image** out);
+}  // extern "C++"
+
 int sf_image_load_paths(const char* model_path, const char* kernels_path, const char* const* component_dirs, int count,
                         int memory, sf_image** out) {
     if (model_path == nullptr || out == nullptr || count < 0 || (count > 0 && component_dirs == nullptr))
@@ -1368,7 +1887,154 @@ int sf_image_load_paths(const char* model_path, const char* kernels_path, const 
     return guarded(SF_ERR_LOAD, [&]() -> int {
         namespace fs = std::filesystem;
         std::error_code ec;
-        if (!fs::is_directory(fs::u8path(model_path), ec)) return fail(SF_ERR_LOAD, std::string("Model folder not found: ") + model_path);
+        // a music model with a language model in one GGUF file (HeartMuLa: the file, or a folder of it alone)
+        fs::path music_file;
+        if (open_diffusion::music::is_model(fs::u8path(model_path), &music_file)) {
+            open_diffusion::music::Options options;
+            options.low_memory = memory == SF_MEMORY_LOW;
+            const auto make_tokenizer = [](const std::string& json) -> open_diffusion::music::Tokenizer {
+                std::shared_ptr<tokenizers::Tokenizer> t(tokenizers::Tokenizer::FromBlobJSON(json).release());
+                open_diffusion::music::Tokenizer out;
+                out.encode = [t](const std::string& text) { return tokens_of(*t, text); };
+                out.decode = [t](const std::vector<int32_t>& ids) { return t->Decode(std::vector<int>(ids.begin(), ids.end())); };
+                out.id = [t](const std::string& token) { return static_cast<int32_t>(t->TokenToId(token)); };
+                return out;
+            };
+            // YuE2's NAR, HeartMuLa's flow blocks, ACE Music's DiT and its decoder's blocks on the NPU when their kernel set
+            // (kernels_path's or the library's) and an NPU are there; without them, or with STRIXFLOW_YUE2_CPU=1 /
+            // STRIXFLOW_HEARTMULA_CPU=1 / STRIXFLOW_ACEMUSIC_CPU=1, on the CPU (the models' token steps go to the NPU by
+            // themselves: npu_lm_set.hpp)
+            std::optional<npu_lock> lock;
+            {
+                const auto asked_cpu = [](const char* name) {
+                    const char* cpu = std::getenv(name);
+                    return cpu != nullptr && *cpu != '\0' && std::strcmp(cpu, "0") != 0;
+                };
+                const open_diffusion::gguf::File head(music_file, true);
+                const std::string family = open_diffusion::music::family_of(head);
+                const bool heartmula = family == "heartmula" && !asked_cpu("STRIXFLOW_HEARTMULA_CPU");
+                const bool acemusic = family == "ace_music" && !asked_cpu("STRIXFLOW_ACEMUSIC_CPU");
+                // the kernel set of a part of the model and the device, or a line that says why the part runs on the CPU
+                const auto on_npu = [&](const char* part, std::shared_ptr<const open_diffusion::KernelStore>& kernels, const auto& find) {
+                    std::string why;
+                    try {
+                        kernels = find(kernels_path != nullptr ? std::string(kernels_path) : std::string(), &why);
+                        if (kernels && options.device == nullptr) {
+                            npu_lock open;
+                            options.device = utils::require_npu_device(nullptr, "performance");
+                        }
+                    } catch (const std::exception& e) {
+                        why = e.what();
+                        kernels = nullptr;
+                    }
+                    if (!kernels) std::fprintf(stderr, "StrixFlow: %s runs on the CPU (%s)\n", part, why.c_str());
+                };
+                if (heartmula) on_npu("heartmula: the codec's flow", options.kernels, open_diffusion::music::heartmulanpu::find_kernels);
+                if (acemusic) {
+                    namespace am = open_diffusion::music::acemusicnpu;
+                    on_npu("acemusic: the flow transformer", options.dit_kernels,
+                           [](const std::string& dir, std::string* why) { return am::find_kernels(am::kDitKernelFamily, dir, why); });
+                    on_npu("acemusic: the decoder", options.kernels,
+                           [](const std::string& dir, std::string* why) { return am::find_kernels(am::kKernelFamily, dir, why); });
+                }
+                if (family == "yue2" && !asked_cpu("STRIXFLOW_YUE2_CPU")) {
+                    std::string why;
+                    auto kernels = open_diffusion::music::yue2npu::find_kernels(kernels_path != nullptr ? kernels_path : "", &why);
+                    if (kernels) {
+                        try {
+                            options.device = utils::require_npu_device(nullptr, "performance");
+                            options.kernels = std::move(kernels);
+                            lock.emplace();
+                        } catch (const std::exception&) {
+                            options.device = nullptr;
+                        }
+                    }
+                }
+            }
+            auto handle = std::make_unique<sf_image>();
+            handle->music = std::make_unique<open_diffusion::music::Model>(music_file, make_tokenizer, options);
+            *out = handle.release();
+            return SF_OK;
+        }
+        // a speech model in one GGUF file (OmniVoice, Reverb: the file, or a folder of it alone)
+        fs::path speech_file;
+        if (open_diffusion::speech::is_model(fs::u8path(model_path), &speech_file)) {
+            // the family first, as the recognizers': only OmniVoice and Reverb have a generator on the NPU (a kernel set,
+            // the device, the lock); the others have theirs on the CPU whatever kernels_path names and whether there is
+            // an NPU, and a language model among them puts its token steps on the NPU itself (npu_lm_set.hpp) unless
+            // the CPU was asked for
+            const char* cpu = std::getenv("STRIXFLOW_SPEECH_CPU");
+            const bool asked_cpu = cpu != nullptr && *cpu != '\0' && std::strcmp(cpu, "0") != 0;
+            bool on_cpu = asked_cpu;
+            {
+                const open_diffusion::gguf::File head(speech_file, true);
+                if (!open_diffusion::speech::uses_npu(open_diffusion::speech::family_of(head))) on_cpu = true;
+            }
+            std::string why;
+            std::shared_ptr<const open_diffusion::KernelStore> kernels;
+            if (!on_cpu) kernels = open_diffusion::speech::find_kernels(kernels_path != nullptr ? kernels_path : "", &why);
+            if (!kernels && !on_cpu) return fail(SF_ERR_LOAD, "No speech kernel set: " + why);
+            open_diffusion::speech::Options options;
+            options.low_memory = memory == SF_MEMORY_LOW;
+            options.cpu = asked_cpu;
+            const auto make_tokenizer = [](const std::string& json) -> open_diffusion::speech::Tokenize {
+                std::shared_ptr<tokenizers::Tokenizer> t(tokenizers::Tokenizer::FromBlobJSON(json).release());
+                return [t](const std::string& text) { return tokens_of(*t, text); };
+            };
+            std::optional<npu_lock> lock;
+            if (!on_cpu) lock.emplace();
+            auto handle = std::make_unique<sf_image>();
+            handle->speech = std::make_unique<open_diffusion::speech::Model>(
+                speech_file, std::move(kernels), on_cpu ? nullptr : utils::require_npu_device(nullptr, "performance"),
+                make_tokenizer, options);
+            *out = handle.release();
+            return SF_OK;
+        }
+        // a speech recognizer in one GGUF file (Whisper-architecture models, Granite Speech 5.0 TurboCTC)
+        fs::path asr_file;
+        if (open_diffusion::asr::is_model(fs::u8path(model_path), &asr_file)) {
+            const open_diffusion::gguf::File head(asr_file, true);
+            const std::string fam = open_diffusion::asr::family_of(head);
+            const char* cpu = std::getenv("STRIXFLOW_ASR_CPU");
+            const bool on_cpu = cpu != nullptr && *cpu != '\0' && std::strcmp(cpu, "0") != 0;
+            std::shared_ptr<const open_diffusion::KernelStore> kernels;
+            // the family's kernel set, where one serves the model (else its NPU part runs on the CPU)
+            const std::string family = open_diffusion::asr::kernels_for(head, fam);
+            if (!on_cpu && !family.empty()) {
+                std::string why;
+                kernels = open_diffusion::asr::find_kernels(family, kernels_path != nullptr ? kernels_path : "", &why);
+                if (!kernels) return fail(SF_ERR_LOAD, "No " + family + " kernel set: " + why);
+            }
+            open_diffusion::asr::Options options;
+            options.low_memory = memory == SF_MEMORY_LOW;
+            options.cpu = on_cpu;
+            const auto make_tokenizer = [](const std::string& json) -> open_diffusion::asr::Tokenizer {
+                std::shared_ptr<tokenizers::Tokenizer> t(tokenizers::Tokenizer::FromBlobJSON(json).release());
+                open_diffusion::asr::Tokenizer out;
+                out.encode = [t](const std::string& text) { return tokens_of(*t, text); };
+                out.decode = [t](const std::vector<int32_t>& ids) { return t->Decode(std::vector<int>(ids.begin(), ids.end())); };
+                out.id = [t](const std::string& token) { return static_cast<int32_t>(t->TokenToId(token)); };
+                out.token = [t](int32_t id) { return t->IdToToken(id); };
+                return out;
+            };
+            const bool npu = kernels != nullptr;
+            std::optional<npu_lock> lock;   // only for an encoder on the NPU, as the transcription's
+            if (npu) lock.emplace();
+            auto handle = std::make_unique<sf_image>();
+            handle->asr = std::make_unique<open_diffusion::asr::Model>(
+                asr_file, std::move(kernels), npu ? utils::require_npu_device(nullptr, "performance") : nullptr,
+                make_tokenizer, options);
+            *out = handle.release();
+            return SF_OK;
+        }
+        // a model folder, or a model in one GGUF file (Stable Audio 3, ACE-Step 1.5 base: the file, or a folder of it
+        // alone)
+        if (!fs::is_directory(fs::u8path(model_path), ec) && !open_diffusion::gguf_models::is_model(fs::u8path(model_path))) {
+            // a GGUF file no reader takes: why (gguf_refusal), else the folder is not there
+            if (const std::string why = gguf_refusal(fs::u8path(model_path)); !why.empty())
+                return fail(SF_ERR_LOAD, std::string(model_path) + ": " + why);
+            return fail(SF_ERR_LOAD, std::string("Model folder not found: ") + model_path);
+        }
         std::vector<fs::path> components;
         for (int i = 0; i < count; ++i) {
             if (component_dirs[i] == nullptr || *component_dirs[i] == '\0') return fail(SF_ERR_ARGUMENT, "empty component folder");
@@ -1376,29 +2042,254 @@ int sf_image_load_paths(const char* model_path, const char* kernels_path, const 
         }
         // the model's files: model.config (or loose files) in the model folder, weight files there or in the
         // component folders, checked against model.config's record
-        const auto files = std::make_shared<const open_diffusion::ModelFiles>(fs::u8path(model_path), std::move(components));
-        if (!files->exists("bundle.json"))
+        // a GGUF model's small files are its kernel set's and its weights are packed into a cache at the first load
+        const auto files = std::make_shared<const open_diffusion::ModelFiles>(fs::u8path(model_path), std::move(components),
+                                                                              kernels_path != nullptr ? kernels_path : "");
+        return load_model_files(files, model_path, kernels_path, memory, out);
+    });
+}
+
+extern "C++" {
+namespace {
+
+// The component folders of a call, or an error status.
+int component_list(const char* const* component_dirs, int count, std::vector<std::filesystem::path>* out) {
+    if (count < 0 || (count > 0 && component_dirs == nullptr)) return fail(SF_ERR_ARGUMENT, "null argument");
+    for (int i = 0; i < count; ++i) {
+        if (component_dirs[i] == nullptr || *component_dirs[i] == '\0') return fail(SF_ERR_ARGUMENT, "empty component folder");
+        out->push_back(std::filesystem::u8path(component_dirs[i]));
+    }
+    return SF_OK;
+}
+
+}  // namespace
+
+static int load_model_files(const std::shared_ptr<const open_diffusion::ModelFiles>& files, const char* model_path,
+                            const char* kernels_path, int memory, sf_image** out) {
+    namespace fs = std::filesystem;
+    if (!files->exists("bundle.json"))
+        return fail(SF_ERR_LOAD, std::string("Missing ") + open_diffusion::ModelFiles::kConfigFile + " or bundle.json in " +
+                                     model_path);
+    // FastFlowLM's tokenizer opens <folder>\tokenizer.json: the folder it was found in
+    const fs::path tokenizer = files->path("tokenizer.json");
+    std::string report;
+    const auto kernels = open_diffusion::find_kernels(*files, kernels_path != nullptr ? kernels_path : "", &report);
+    if (!kernels) return fail(SF_ERR_LOAD, report);
+    npu_lock lock;
+    auto handle = std::make_unique<sf_image>();
+    handle->tokenizer = std::make_unique<Tokenizer>(tokenizer.parent_path().string());
+    if (files->exists("tokenizer_t5.json")) handle->t5 = std::make_unique<NamedTokenizer>(files->path("tokenizer_t5.json"));
+    handle->engine = std::make_unique<open_diffusion::Engine>(files, kernels, utils::require_npu_device(nullptr, "performance"),
+                                                              memory == SF_MEMORY_LOW);
+    *out = handle.release();
+    return SF_OK;
+}
+}  // extern "C++"
+
+int sf_set_cache_dir(const char* directory_utf8) {
+    return guarded(SF_ERR_ARGUMENT, [&]() -> int {
+        open_diffusion::transformer_pack::set_cache_root(directory_utf8 != nullptr ? directory_utf8 : "");
+        return SF_OK;
+    });
+}
+
+int sf_image_load_override(const char* base_model_path, const char* kernels_path, const char* const* component_dirs,
+                           int count, const char* transformer_file, const char* cache_dir, int memory,
+                           sf_pack_progress_callback progress, void* user, sf_image** out) {
+    if (base_model_path == nullptr || transformer_file == nullptr || out == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (memory != SF_MEMORY_KEEP && memory != SF_MEMORY_LOW) return fail(SF_ERR_ARGUMENT, "unknown memory mode");
+    *out = nullptr;
+    std::vector<std::filesystem::path> components;
+    if (const int s = component_list(component_dirs, count, &components); s != SF_OK) return s;
+    bool cancelled = false;
+    const int status = guarded(SF_ERR_LOAD, [&]() -> int {
+        namespace fs = std::filesystem;
+        namespace tp = open_diffusion::transformer_pack;
+        std::error_code ec;
+        if (!fs::is_directory(fs::u8path(base_model_path), ec))
+            return fail(SF_ERR_LOAD, std::string("Model folder not found: ") + base_model_path);
+        const open_diffusion::ModelFiles base(fs::u8path(base_model_path), components);
+        if (!base.exists("bundle.json"))
             return fail(SF_ERR_LOAD, std::string("Missing ") + open_diffusion::ModelFiles::kConfigFile + " or bundle.json in " +
-                                         model_path);
-        // FastFlowLM's tokenizer opens <folder>\tokenizer.json: the folder it was found in
-        const fs::path tokenizer = files->path("tokenizer.json");
-        std::string report;
-        const auto kernels = open_diffusion::find_kernels(*files, kernels_path != nullptr ? kernels_path : "", &report);
-        if (!kernels) return fail(SF_ERR_LOAD, report);
+                                         base_model_path);
+        const nlohmann::json bundle = base.json("bundle.json");
+        const std::string family = bundle.value("family", std::string());
+        std::string report, why;
+        const auto kernels = open_diffusion::find_kernels(base, kernels_path != nullptr ? kernels_path : "", &report);
+        const auto map = tp::find_map(family, kernels.get(), &why);
+        if (!map) return fail(SF_ERR_LOAD, family + ": family not supported yet (" + why + ")");
+        const auto source = std::make_shared<const open_diffusion::tensors::Source>(fs::u8path(transformer_file));
+        const tp::View view(source, *map);
+        if (view.detected() == 0) {
+            const tp::Report r = tp::check(fs::u8path(transformer_file), fs::u8path(base_model_path), components,
+                                           kernels_path != nullptr ? kernels_path : "", cache_dir != nullptr ? cache_dir : "");
+            return fail(SF_ERR_LOAD, std::string(transformer_file) + ": " + r.problem);
+        }
+        if (!view.problem().empty()) return fail(SF_ERR_LOAD, std::string(transformer_file) + ": " + view.problem());
+        // the packed files, from the cache or packed now (before the NPU lock: packing does not use the NPU)
+        fs::path folder;
+        const auto packed = tp::ensure(view, *map, base, bundle, cache_dir != nullptr ? cache_dir : "",
+                                       [&](int done, int total) {
+                                           cancelled = progress != nullptr && progress(done, total, user) != 0;
+                                           return cancelled;
+                                       },
+                                       &folder);
+        const auto files = std::make_shared<const open_diffusion::ModelFiles>(fs::u8path(base_model_path), components, packed);
+        return load_model_files(files, base_model_path, kernels_path, memory, out);
+    });
+    return cancelled && status != SF_OK ? fail(SF_ERR_CANCELLED, "the packing was cancelled") : status;
+}
+
+int sf_transformer_check(const char* transformer_file, const char* base_model_path, const char* const* component_dirs,
+                         int count, const char* cache_dir, char* report, int* report_count) {
+    if (transformer_file == nullptr || report_count == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    std::vector<std::filesystem::path> components;
+    if (const int s = component_list(component_dirs, count, &components); s != SF_OK) return s;
+    return guarded(SF_ERR_LOAD, [&]() -> int {
+        namespace fs = std::filesystem;
+        const auto r = open_diffusion::transformer_pack::check(
+            fs::u8path(transformer_file), base_model_path != nullptr && *base_model_path ? fs::u8path(base_model_path) : fs::path(),
+            components, "", cache_dir != nullptr ? cache_dir : "");
+        const int s = copy_out(r.to_json().dump(), report, report_count);
+        if (s != SF_OK) return s;
+        if (!r.ok) return fail(SF_ERR_LOAD, std::string(transformer_file) + ": " + r.problem);
+        g_last_error.clear();
+        return SF_OK;
+    });
+}
+
+int sf_transformer_pack(const char* transformer_file, const char* base_model_path, const char* const* component_dirs,
+                        int count, const char* out_dir, int flags, sf_pack_progress_callback progress, void* user) {
+    if (transformer_file == nullptr || base_model_path == nullptr || out_dir == nullptr)
+        return fail(SF_ERR_ARGUMENT, "null argument");
+    std::vector<std::filesystem::path> components;
+    if (const int s = component_list(component_dirs, count, &components); s != SF_OK) return s;
+    bool cancelled = false;
+    const int status = guarded(SF_ERR_LOAD, [&]() -> int {
+        namespace fs = std::filesystem;
+        open_diffusion::transformer_pack::pack_folder(
+            fs::u8path(transformer_file), fs::u8path(base_model_path), components, "", fs::u8path(out_dir),
+            (flags & SF_PACK_COPY_SHARED) != 0, [&](int done, int total) {
+                cancelled = progress != nullptr && progress(done, total, user) != 0;
+                return cancelled;
+            });
+        return SF_OK;
+    });
+    return cancelled && status != SF_OK ? fail(SF_ERR_CANCELLED, "the packing was cancelled") : status;
+}
+
+int sf_model_kind(const char* model_path) {
+    if (model_path == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    return guarded(SF_ERR_LOAD, [&]() -> int {
+        const std::filesystem::path path = std::filesystem::u8path(model_path);
+        std::error_code ec;
+        g_last_error.clear();
+        // a GGUF file (or a folder of one) no reader takes: SF_MODEL_NONE as before, and sf_last_error says why
+        const auto none = [&]() -> int {
+            if (const std::string why = gguf_refusal(path); !why.empty()) g_last_error = std::string(model_path) + ": " + why;
+            return SF_MODEL_NONE;
+        };
+        // a GGUF a reader takes whose tensors are quantized in a type none reads (a Q4_K file): SF_MODEL_NONE and why
+        const auto readable = [&](int kind) -> int {
+            if (const std::string why = gguf_unread(path); !why.empty()) {
+                g_last_error = std::string(model_path) + ": " + why;
+                return SF_MODEL_NONE;
+            }
+            return kind;
+        };
+        // a file is a GGUF model (Stable Audio 3: a song's), an upscaler or nothing (interface 13); a folder what its
+        // bundle says, or what its one GGUF file is
+        if (open_diffusion::music::is_model(path)) return readable(SF_MODEL_AUDIO);
+        if (open_diffusion::speech::is_model(path)) return readable(SF_MODEL_SPEECH);
+        if (open_diffusion::asr::is_model(path)) return readable(SF_MODEL_ASR);
+        if (std::filesystem::is_regular_file(path, ec)) {
+            open_diffusion::gguf_models::Model model;
+            if (open_diffusion::gguf_models::is_model(path, nullptr, &model)) return readable(model.kind);
+            return open_diffusion::upscaler_problem(path).empty() ? SF_MODEL_UPSCALE : none();
+        }
+        const int kind = open_diffusion::model_kind(path);
+        if (kind == SF_MODEL_NONE) return none();
+        return gguf_file_of(path).empty() ? kind : readable(kind);
+    });
+}
+
+int sf_upscale_check(const char* model_path) {
+    if (model_path == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    return guarded(SF_ERR_LOAD, [&]() -> int {
+        const std::string why = open_diffusion::upscaler_problem(std::filesystem::u8path(model_path));
+        return why.empty() ? SF_OK : fail(SF_ERR_LOAD, std::string(model_path) + ": " + why);
+    });
+}
+
+int sf_upscale_load(const char* model_path, const char* kernels_path, const sf_upscale_options* options,
+                    sf_upscaler** out) {
+    if (model_path == nullptr || out == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    *out = nullptr;
+    return guarded(SF_ERR_LOAD, [&]() -> int {
+        const std::filesystem::path path = std::filesystem::u8path(model_path);
+        if (const std::string why = open_diffusion::upscaler_problem(path); !why.empty())
+            return fail(SF_ERR_LOAD, std::string(model_path) + ": " + why);
+        std::string why;
+        const auto kernels = open_diffusion::find_upscale_kernels(kernels_path != nullptr ? kernels_path : "", &why);
+        if (!kernels) return fail(SF_ERR_LOAD, "No upscaler kernel set: " + why);
+        open_diffusion::Upscaler::Options o;
+        if (options != nullptr) {
+            if (options->tile < 0 || options->overlap < 0) return fail(SF_ERR_ARGUMENT, "a negative tile or overlap");
+            o.tile = options->tile;
+            if (options->overlap > 0) o.halo = options->overlap;
+        }
         npu_lock lock;
-        auto handle = std::make_unique<sf_image>();
-        handle->tokenizer = std::make_unique<Tokenizer>(tokenizer.parent_path().string());
-        if (files->exists("tokenizer_t5.json")) handle->t5 = std::make_unique<NamedTokenizer>(files->path("tokenizer_t5.json"));
-        handle->engine = std::make_unique<open_diffusion::Engine>(files, kernels, utils::require_npu_device(nullptr, "performance"),
-                                                                  memory == SF_MEMORY_LOW);
+        auto handle = std::make_unique<sf_upscaler>();
+        handle->upscaler = std::make_unique<open_diffusion::Upscaler>(path, kernels, utils::require_npu_device(nullptr, "performance"), o);
         *out = handle.release();
         return SF_OK;
     });
 }
 
-int sf_model_kind(const char* model_path) {
-    if (model_path == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
-    return guarded(SF_ERR_LOAD, [&]() -> int { return open_diffusion::model_kind(std::filesystem::u8path(model_path)); });
+void sf_upscale_free(sf_upscaler* upscaler) {
+    try {
+        npu_lock lock;
+        delete upscaler;
+    } catch (...) {
+    }
+}
+
+int sf_upscale_info(sf_upscaler* upscaler, int32_t* scale, int32_t* blocks, int32_t* tile, int32_t* overlap,
+                    int32_t* max_side) {
+    if (upscaler == nullptr) return fail(SF_ERR_ARGUMENT, "upscaler is null");
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        const open_diffusion::Upscaler& u = *upscaler->upscaler;
+        if (scale != nullptr) *scale = u.scale();
+        if (blocks != nullptr) *blocks = u.blocks();
+        if (tile != nullptr) *tile = u.tile();
+        if (overlap != nullptr) *overlap = u.halo();
+        if (max_side != nullptr) *max_side = open_diffusion::Upscaler::max_side();
+        return SF_OK;
+    });
+}
+
+int sf_upscale_image(sf_upscaler* upscaler, const uint8_t* rgb, int32_t width, int32_t height,
+                     sf_image_progress_callback on_progress, void* user, uint8_t* out, int* count) {
+    if (upscaler == nullptr || rgb == nullptr || count == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        open_diffusion::Upscaler& u = *upscaler->upscaler;
+        if (const std::string why = u.size_problem(width, height); !why.empty()) return fail(SF_ERR_ARGUMENT, why);
+        const size_t bytes = static_cast<size_t>(width) * height * 3 * u.scale() * u.scale();
+        if (const int rc = check_buffer(bytes, out, count)) return rc;
+        // the lock per tile: another process's call runs between two tiles, where nothing of ours is in flight
+        std::optional<npu_lock> lock;
+        lock.emplace();
+        try {
+            u.upscale(rgb, width, height, out, [&](int done, int total) {
+                lock.reset();
+                lock.emplace();
+                return on_progress == nullptr || on_progress("tile", done, total, user) == 0;
+            });
+        } catch (const open_diffusion::Cancelled&) {
+            return fail(SF_ERR_CANCELLED, "The upscale was cancelled");
+        }
+        return SF_OK;
+    });
 }
 
 void sf_image_free(sf_image* image) {
@@ -1411,6 +2302,7 @@ void sf_image_free(sf_image* image) {
 
 int sf_image_sizes(sf_image* image, int edit, int32_t* sizes, int* count) {
     if (image == nullptr) return fail(SF_ERR_ARGUMENT, "image is null");
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         return copy_out(edit != 0 ? image->engine->edit_sizes() : image->engine->sizes(), sizes, count);
     });
@@ -1418,21 +2310,33 @@ int sf_image_sizes(sf_image* image, int edit, int32_t* sizes, int* count) {
 
 int sf_image_default_steps(sf_image* image) {
     if (image == nullptr) return fail(SF_ERR_ARGUMENT, "image is null");
+    if (image->music) return image->music->info().default_steps;
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int { return image->engine->default_steps(); });
 }
 
 int sf_image_max_steps(sf_image* image) {
     if (image == nullptr) return fail(SF_ERR_ARGUMENT, "image is null");
+    if (image->music) return image->music->info().max_steps;
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int { return image->engine->max_steps(); });
 }
 
 int sf_image_max_prompt_tokens(sf_image* image) {
     if (image == nullptr) return fail(SF_ERR_ARGUMENT, "image is null");
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int { return image->engine->max_tokens(); });
 }
 
 int sf_image_sampling_info(sf_image* image, float* guidance, int32_t* flags) {
     if (image == nullptr) return fail(SF_ERR_ARGUMENT, "image is null");
+    if (image->music) {
+        // a music model with a language model: its language model's guidance, its codec's step count
+        if (guidance != nullptr) *guidance = image->music->info().default_guidance;
+        if (flags != nullptr) *flags = image->music->info().sampling;
+        return SF_OK;
+    }
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         const open_diffusion::Engine& engine = *image->engine;
         if (guidance != nullptr) *guidance = engine.default_guidance();
@@ -1446,14 +2350,17 @@ int sf_image_sampling_info(sf_image* image, float* guidance, int32_t* flags) {
 
 int sf_image_tokenize(sf_image* image, const char* prompt_utf8, int32_t* ids, int* count) {
     if (image == nullptr || prompt_utf8 == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         check_image_model(*image->engine);
+        check_text(prompt_utf8);
         return copy_out(prompt_ids(*image, prompt_utf8, false, false), ids, count);   // text to image's count
     });
 }
 
 int sf_image_limits(sf_image* image, int32_t* step, int32_t* min_side, int32_t* max_tokens) {
     if (image == nullptr) return fail(SF_ERR_ARGUMENT, "image is null");
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         if (step != nullptr) *step = image->engine->size_step();
         if (min_side != nullptr) *min_side = open_diffusion::kMinPixels;
@@ -1466,6 +2373,7 @@ int sf_image_limits(sf_image* image, int32_t* step, int32_t* min_side, int32_t* 
 
 int sf_image_size_supported(sf_image* image, int width, int height, int references) {
     if (image == nullptr) return fail(SF_ERR_ARGUMENT, "image is null");
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         check_image_model(*image->engine);
         const std::string problem = image->engine->size_problem(width, height, std::max(0, references));
@@ -1477,6 +2385,7 @@ int sf_image_set_loras(sf_image* image, const char* const* paths, const float* s
                         int* skipped) {
     if (image == nullptr || count < 0 || (count > 0 && (paths == nullptr || strengths == nullptr)))
         return fail(SF_ERR_ARGUMENT, "bad argument");
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_LOAD, [&]() -> int {
         std::vector<std::pair<std::string, float>> files;
         for (int i = 0; i < count; i++) {
@@ -1497,6 +2406,7 @@ int sf_image_set_loras(sf_image* image, const char* const* paths, const float* s
 int sf_image_preview(sf_image* image, uint8_t* rgb, int* count, int32_t* width, int32_t* height) {
     if (image == nullptr || count == nullptr || width == nullptr || height == nullptr)
         return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         std::vector<uint8_t> pixels;
         int w = 0, h = 0;
@@ -1511,6 +2421,7 @@ int sf_image_preview(sf_image* image, uint8_t* rgb, int* count, int32_t* width, 
 
 int sf_image_prepare(sf_image* image, int width, int height, int references) {
     if (image == nullptr) return fail(SF_ERR_ARGUMENT, "image is null");
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         check_image_model(*image->engine);
         const std::string problem = image->engine->size_problem(width, height, std::max(0, references));
@@ -1527,6 +2438,7 @@ int sf_image_generate(sf_image* image, const sf_image_request* request, sf_image
                        void* user, uint8_t* rgb, int* count) {
     if (image == nullptr || request == nullptr || request->prompt_utf8 == nullptr || count == nullptr)
         return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!image->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*image));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         open_diffusion::Engine& engine = *image->engine;
         check_image_model(engine);
@@ -1566,6 +2478,14 @@ int sf_image_generate(sf_image* image, const sf_image_request* request, sf_image
 
 int sf_audio_info(sf_image* model, int32_t* sample_rate, int32_t* channels, float* max_seconds) {
     if (model == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (model->music) {
+        const open_diffusion::music::Info& i = model->music->info();
+        if (sample_rate) *sample_rate = i.sample_rate;
+        if (channels) *channels = i.channels;
+        if (max_seconds) *max_seconds = i.max_seconds;
+        return SF_OK;
+    }
+    if (!model->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*model));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         open_diffusion::Engine& engine = *model->engine;
         if (!engine.is_audio()) return fail(SF_ERR_UNSUPPORTED, "The model makes images (sf_image_generate)");
@@ -1576,20 +2496,85 @@ int sf_audio_info(sf_image* model, int32_t* sample_rate, int32_t* channels, floa
     });
 }
 
+int sf_audio_tasks(sf_image* model, int32_t* flags) {
+    if (model == nullptr || flags == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (model->music) {
+        *flags = model->music->info().tasks;
+        return SF_OK;
+    }
+    if (!model->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*model));
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        open_diffusion::Engine& engine = *model->engine;
+        if (!engine.is_audio()) return fail(SF_ERR_UNSUPPORTED, "The model makes images (sf_image_generate)");
+        // reference audio is ACE-Step's (its timbre); Stable Audio 3 encodes a source but reads no reference
+        const bool reference = engine.audio_encodes() && !engine.audio_seconds() && !engine.sound_effects();
+        *flags = (engine.audio_encodes() ? SF_AUDIO_TASK_REPAINT : 0) | (reference ? SF_AUDIO_TASK_REFERENCE : 0) |
+                 (engine.audio_covers() ? SF_AUDIO_TASK_COVER : 0) |
+                 (engine.audio_base_tasks() ? SF_AUDIO_TASK_EXTRACT | SF_AUDIO_TASK_LEGO | SF_AUDIO_TASK_COMPLETE : 0);
+        return SF_OK;
+    });
+}
+
 int sf_audio_generate(sf_image* model, const sf_audio_request* request, sf_image_progress_callback on_progress,
                        void* user, float* samples, int* count) {
     if (model == nullptr || request == nullptr || request->caption_utf8 == nullptr || count == nullptr)
         return fail(SF_ERR_ARGUMENT, "null argument");
+    if (model->music) return music_generate(*model->music, *request, on_progress, user, samples, count);
+    if (!model->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*model));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         open_diffusion::Engine& engine = *model->engine;
         if (!engine.is_audio()) return fail(SF_ERR_UNSUPPORTED, "The model makes images (sf_image_generate)");
-        if (!(request->seconds > 0.f) || request->seconds > engine.audio_max_seconds())
-            return fail(SF_ERR_ARGUMENT, "Unsupported length " + std::to_string(request->seconds) + " s (up to " +
+        for (const char* text : {request->caption_utf8, request->lyrics_utf8, request->sampling.negative_utf8}) check_text(text);
+        if (engine.audio_seconds()) return stable_audio_generate(*model, *request, on_progress, user, samples, count);
+        if (engine.sound_effects()) return sound_effect_generate(*model, *request, on_progress, user, samples, count);
+        // the task and its audio: a song from audio has its source's frames, or more of them where it is extended
+        using Task = open_diffusion::Engine::AudioTask;
+        if (request->task < SF_AUDIO_TEXT || request->task > SF_AUDIO_COMPLETE)
+            return fail(SF_ERR_ARGUMENT, "Unknown task " + std::to_string(request->task));
+        const bool base_task = request->task >= SF_AUDIO_EXTRACT;
+        if (base_task && !engine.audio_base_tasks())
+            return fail(SF_ERR_ARGUMENT, "Extract, lego and complete are tasks of ACE-Step's base model: this model does not have them");
+        for (const char* text : {request->language, request->keyscale, request->timesignature, base_task ? request->track_utf8 : nullptr}) check_text(text);
+        // complete takes a source or none; every other task but text to music needs one
+        const bool has_source = request->source != nullptr && request->source_samples > 0;
+        const bool sourced = request->task != SF_AUDIO_TEXT && (request->task != SF_AUDIO_COMPLETE || has_source);
+        const Task task = request->task == SF_AUDIO_COVER ? Task::Cover : request->task == SF_AUDIO_REPAINT ? Task::Repaint
+                          : request->task == SF_AUDIO_EXTRACT ? Task::Extract : request->task == SF_AUDIO_LEGO ? Task::Lego
+                          : request->task == SF_AUDIO_COMPLETE ? Task::Complete : Task::Text;
+        if (sourced && !has_source)
+            return fail(SF_ERR_ARGUMENT, "The task needs source audio");
+        if (sourced && !(task == Task::Cover ? engine.audio_covers() : engine.audio_encodes()))
+            return fail(SF_ERR_ARGUMENT, task == Task::Cover ? "The model's folder has no audio tokenizer: it makes no covers"
+                                                             : "The model's folder has no audio encoder: it takes no source audio");
+        if (task == Task::Cover && request->cover_strength != 0.f && request->cover_strength != 1.f)
+            return fail(SF_ERR_ARGUMENT, "A cover strength other than 1 is not supported yet");
+        const bool referenced = request->reference != nullptr && request->reference_samples > 0;
+        if (referenced && !engine.audio_encodes())
+            return fail(SF_ERR_ARGUMENT, "The model's folder has no audio encoder: it takes no reference audio");
+        int frames = request->seconds > 0.f ? engine.audio_frames(request->seconds) : 0;
+        if (sourced) {
+            const int have = engine.audio_source_frames(static_cast<size_t>(request->source_samples));
+            if (have == 0) return fail(SF_ERR_ARGUMENT, "The source audio is shorter than a latent frame");
+            // a cover, an extract and a complete are as long as the source; a repaint and a lego may extend it
+            frames = task == Task::Cover || task == Task::Extract || task == Task::Complete ? have : std::max(frames, have);
+        }
+        const float seconds = sourced ? static_cast<float>(frames) / static_cast<float>(engine.audio_frames(1.f))
+                                      : request->seconds;
+        if (frames <= 0 || seconds > engine.audio_max_seconds() + 1e-3f)
+            return fail(SF_ERR_ARGUMENT, "Unsupported length " + std::to_string(seconds) + " s (up to " +
                                           std::to_string(engine.audio_max_seconds()) + " s)");
         check_argument(engine.steps_problem(request->steps));
         set_sampling(engine, request->sampling);
-        const size_t needed = engine.audio_floats(request->seconds);
+        const size_t needed = engine.audio_frame_floats(frames);
         if (const int rc = check_buffer(needed, samples, count)) return rc;
+
+        // the source's and the reference's latents, on the CPU before the NPU is taken; kept for the next song of them
+        if ((sourced || referenced) && on_progress != nullptr && on_progress("encode", 0, 0, user) != 0)
+            return fail(SF_ERR_CANCELLED, "The song was cancelled");
+        engine.set_audio_source(sourced ? request->source : nullptr, static_cast<size_t>(std::max(request->source_samples, 0)),
+                                task, request->repaint_start, request->repaint_end, frames);
+        engine.set_audio_reference(referenced ? request->reference : nullptr,
+                                   static_cast<size_t>(std::max(request->reference_samples, 0)));
 
         // the pipeline's two strings (export_acestep_text.py): the caption in its SFT template with the metadata,
         // the lyrics in theirs, each cut at its maximum with the end-of-text id appended
@@ -1601,13 +2586,16 @@ int sf_audio_generate(sf_image* model, const sf_audio_request* request, sf_image
             {"bpm", request->bpm > 0 ? std::to_string(request->bpm) : unknown},
             {"timesignature", blank(request->timesignature) ? unknown : std::string(request->timesignature)},
             {"keyscale", blank(request->keyscale) ? unknown : std::string(request->keyscale)},
-            {"duration", std::to_string(static_cast<int>(request->seconds))}});
+            {"duration", std::to_string(static_cast<int>(seconds))}});
         const std::string lyrics = fill_template(lyr.at("template").get<std::string>(), {
             {"language", blank(request->language) ? lyr.value("language", std::string("en")) : std::string(request->language)},
             {"lyrics", request->lyrics_utf8 == nullptr ? std::string() : std::string(request->lyrics_utf8)}});
         const int eos = text.at("eos_id").get<int>();
         const std::string caption = fill_template(cap.at("template").get<std::string>(), {
-            {"instruction", cap.at("instruction").get<std::string>()}, {"caption", request->caption_utf8},
+            // the task's instruction (pipeline_ace_step.py TASK_INSTRUCTIONS); the bundle's is text to music's
+            {"instruction", acestep_instruction(request->task, base_task ? request->track_utf8 : nullptr,
+                                                cap.at("instruction").get<std::string>())},
+            {"caption", request->caption_utf8},
             {"metas", metas}});
         const std::vector<int32_t> caption_ids = acestep_text_ids(*model->tokenizer, caption, cap.at("max_tokens").get<size_t>(), eos);
         const std::vector<int32_t> lyric_ids = acestep_text_ids(*model->tokenizer, lyrics, lyr.at("max_tokens").get<size_t>(), eos);
@@ -1622,7 +2610,7 @@ int sf_audio_generate(sf_image* model, const sf_audio_request* request, sf_image
 
         npu_lock lock;
         const release_after release{engine};
-        engine.select_audio(request->seconds, request->steps);
+        engine.select_audio_frames(frames, request->steps);
         for (int pass = engine.guidance() != 1.f ? 1 : 0; pass >= 0; --pass) {
             engine.condition(pass);
             engine.set_text(caption_ids, lyric_ids);
@@ -1638,6 +2626,7 @@ int sf_audio_generate(sf_image* model, const sf_audio_request* request, sf_image
 
 int sf_video_info(sf_image* model, int32_t* first_frames, int32_t* frame_step, int32_t* max_tokens, float* frame_rate) {
     if (model == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!model->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*model));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         open_diffusion::Engine& engine = *model->engine;
         if (!engine.is_video()) return fail(SF_ERR_UNSUPPORTED, "The model is not a video model");
@@ -1653,6 +2642,7 @@ int sf_video_generate(sf_image* model, const sf_video_request* request, sf_image
                        void* user, uint8_t* rgb, int* count) {
     if (model == nullptr || request == nullptr || request->prompt_utf8 == nullptr || count == nullptr)
         return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!model->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*model));
     return guarded(SF_ERR_ENGINE, [&]() -> int {
         open_diffusion::Engine& engine = *model->engine;
         if (!engine.is_video()) return fail(SF_ERR_UNSUPPORTED, "The model is not a video model");
@@ -1683,4 +2673,256 @@ int sf_video_generate(sf_image* model, const sf_video_request* request, sf_image
     });
 }
 
+int sf_video_audio_info(sf_image* model, int32_t frames, int32_t* sample_rate, int32_t* channels, int32_t* samples) {
+    if (model == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!model->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*model));
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        open_diffusion::Engine& engine = *model->engine;
+        if (!engine.is_video()) return fail(SF_ERR_UNSUPPORTED, "The model is not a video model");
+        if (!engine.video_has_audio()) return fail(SF_ERR_UNSUPPORTED, "The model makes no sound");
+        const size_t n = engine.video_audio_samples(frames);
+        if (n > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+            return fail(SF_ERR_ARGUMENT, "The sound is too long for one call");
+        if (sample_rate) *sample_rate = engine.video_audio_rate();
+        if (channels) *channels = engine.video_audio_channels();
+        if (samples) *samples = static_cast<int32_t>(n);
+        return SF_OK;
+    });
+}
+
+int sf_video_audio(sf_image* model, float* samples, int* count) {
+    if (model == nullptr || count == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!model->engine) return fail(SF_ERR_UNSUPPORTED, no_engine(*model));
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        open_diffusion::Engine& engine = *model->engine;
+        if (!engine.is_video()) return fail(SF_ERR_UNSUPPORTED, "The model is not a video model");
+        if (!engine.video_has_audio()) return fail(SF_ERR_UNSUPPORTED, "The model makes no sound");
+        // the last video's, empty after a run that made none (select_video clears it)
+        const std::vector<float>& audio = engine.video_audio();
+        if (const int rc = check_buffer(audio.size(), samples, count)) return rc;
+        if (!audio.empty()) std::memcpy(samples, audio.data(), audio.size() * sizeof(float));
+        return SF_OK;
+    });
+}
+
 } // extern "C"
+
+// ---- speech (interface 14)
+
+int sf_speech_info(sf_image* model, sf_speech_traits* info) {
+    if (model == nullptr || info == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!model->speech) return fail(SF_ERR_UNSUPPORTED, "The model is not a speech model");
+    if (info->size < static_cast<int32_t>(offsetof(sf_speech_traits, npu) + sizeof(int32_t)))
+        return fail(SF_ERR_ARGUMENT, "sf_speech_info.size is not set");
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        const open_diffusion::speech::Info& i = model->speech->info();
+        info->sample_rate = i.sample_rate;
+        info->flags = i.flags;
+        info->default_steps = i.default_steps;
+        info->max_steps = i.max_steps;
+        info->default_guidance = i.default_guidance;
+        info->voices = i.voices.c_str();
+        info->languages = i.languages.c_str();
+        info->default_voice = i.default_voice.c_str();
+        info->model = i.model.c_str();
+        info->npu = model->speech->on_npu() ? 1 : 0;
+        return SF_OK;
+    });
+}
+
+// The request grows at its end only: a caller built against an older header sends the smaller size.
+static_assert(offsetof(sf_speech_request, on_audio) == 88 && sizeof(sf_speech_request) == 104);
+
+int sf_speech_generate(sf_image* model, const sf_speech_request* request, sf_image_progress_callback on_progress,
+                       void* user, float* samples, int* count) {
+    if (model == nullptr || request == nullptr || count == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!model->speech) return fail(SF_ERR_UNSUPPORTED, "The model is not a speech model");
+    if (request->size < static_cast<int32_t>(offsetof(sf_speech_request, guidance) + sizeof(float)))
+        return fail(SF_ERR_ARGUMENT, "sf_speech_request.size is not set");
+    if (request->text_utf8 == nullptr) return fail(SF_ERR_ARGUMENT, "text_utf8 is null");
+    if (request->voice_audio != nullptr && (request->voice_samples <= 0 || request->voice_sample_rate <= 0))
+        return fail(SF_ERR_ARGUMENT, "voice_audio needs voice_samples and voice_sample_rate");
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        open_diffusion::speech::Request r;
+        r.text = request->text_utf8;
+        r.language = request->language != nullptr ? request->language : "";
+        r.voice = request->voice != nullptr ? request->voice : "";
+        if (request->voice_audio != nullptr) {
+            r.voice_audio.assign(request->voice_audio, request->voice_audio + request->voice_samples);
+            r.voice_rate = request->voice_sample_rate;
+        }
+        r.reference_text = request->reference_text_utf8 != nullptr ? request->reference_text_utf8 : "";
+        r.instruction = request->instruction_utf8 != nullptr ? request->instruction_utf8 : "";
+        r.speed = request->speed;
+        r.duration = request->duration;
+        r.seed = request->seed;
+        r.steps = request->steps;
+        r.guidance = request->guidance;
+        if (!(r.speed >= 0.f) || !(r.duration >= 0.f) || r.steps < 0) return fail(SF_ERR_ARGUMENT, "a negative speed, duration or step count");
+        // the speech while it is made, for a caller whose request holds the fields
+        const bool live = request->size >= static_cast<int32_t>(offsetof(sf_speech_request, audio_user) + sizeof(void*)) && request->on_audio != nullptr;
+        size_t handed = 0;
+        const auto hand_over = [&](const float* a, size_t n) {
+            handed += n;
+            return request->on_audio(a, static_cast<int>(n), request->audio_user) == 0;
+        };
+        if (live) r.on_audio = hand_over;
+        // a caller that only listens has no buffer to check: the request runs at once
+        const bool buffered = !live || samples != nullptr;
+        const int capacity = *count;
+        if (buffered) {
+            size_t bound = 0;
+            try {
+                bound = model->speech->bound(r);
+            } catch (const std::invalid_argument& e) {
+                return fail(SF_ERR_ARGUMENT, e.what());
+            }
+            if (const int rc = check_buffer(bound, samples, count)) return rc;
+        }
+        std::vector<float> pcm;
+        try {
+            // the lock only for a model whose generator runs on the NPU: the CPU models (NeuTTS, Supertonic, ...) neither
+            // wait for another process's NPU work nor hold it up, and a language model that steps on the NPU (Qwen3 TTS,
+            // Higgs Audio v3) takes it step by step itself
+            std::optional<npu_lock> lock;
+            if (model->speech->holds_npu()) lock.emplace();
+            pcm = model->speech->generate(r, [&](const char* stage, int index, int total) {
+                if (lock) lock->yield();
+                return on_progress == nullptr || on_progress(stage, index, total, user) == 0;
+            });
+        } catch (const open_diffusion::Cancelled&) {
+            if (live) *count = static_cast<int>(handed);
+            return fail(SF_ERR_CANCELLED, "The speech was cancelled");
+        } catch (const std::invalid_argument& e) {
+            return fail(SF_ERR_ARGUMENT, e.what());
+        }
+        if (buffered) {
+            if (pcm.size() > static_cast<size_t>(capacity))
+                return fail(SF_ERR_ENGINE, "The speech is longer than its bound (" + std::to_string(pcm.size()) + " samples)");
+            std::memcpy(samples, pcm.data(), pcm.size() * sizeof(float));
+        }
+        *count = static_cast<int>(pcm.size());
+        return SF_OK;
+    });
+}
+
+// ---- speech recognition of our own (interface 14)
+
+namespace {
+
+// A result and the strings its pointers point at; the registry finds it again in sf_asr_result_free.
+struct asr_box {
+    sf_asr_result r = {};
+    std::string text, language;
+    std::vector<std::string> word_texts, segment_texts, speaker_texts;
+    std::vector<sf_asr_word> words;
+    std::vector<sf_asr_segment> segments;
+    std::vector<const char*> speakers;
+};
+std::mutex asr_boxes_mutex;
+std::map<sf_asr_result*, std::unique_ptr<asr_box>> asr_boxes;
+
+}  // namespace
+
+int sf_asr_info(sf_image* model, sf_asr_traits* info) {
+    if (model == nullptr || info == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    if (!model->asr) return fail(SF_ERR_UNSUPPORTED, "The model is not a speech recognizer");
+    if (info->size < static_cast<int32_t>(offsetof(sf_asr_traits, npu) + sizeof(int32_t)))
+        return fail(SF_ERR_ARGUMENT, "sf_asr_info.size is not set");
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        const open_diffusion::asr::Info& i = model->asr->info();
+        info->sample_rate = i.sample_rate;
+        info->flags = i.flags;
+        info->window_seconds = i.window_seconds;
+        info->languages = i.languages.c_str();
+        info->default_language = i.default_language.c_str();
+        info->model = i.model.c_str();
+        info->npu = model->asr->on_npu() ? 1 : 0;
+        return SF_OK;
+    });
+}
+
+int sf_asr_transcribe(sf_image* model, const sf_asr_request* request, sf_image_progress_callback on_progress, void* user,
+                      sf_asr_result** out) {
+    if (model == nullptr || request == nullptr || out == nullptr) return fail(SF_ERR_ARGUMENT, "null argument");
+    *out = nullptr;
+    if (!model->asr) return fail(SF_ERR_UNSUPPORTED, "The model is not a speech recognizer");
+    if (request->size < static_cast<int32_t>(offsetof(sf_asr_request, max_tokens) + sizeof(int32_t)))
+        return fail(SF_ERR_ARGUMENT, "sf_asr_request.size is not set");
+    if (request->count < 0 || (request->count > 0 && request->samples == nullptr) || request->sample_rate <= 0)
+        return fail(SF_ERR_ARGUMENT, "samples, count and sample_rate");
+    if (request->task != SF_ASR_TASK_TRANSCRIBE && request->task != SF_ASR_TASK_TRANSLATE)
+        return fail(SF_ERR_ARGUMENT, "unknown task");
+    return guarded(SF_ERR_ENGINE, [&]() -> int {
+        // the model's limit (448, or its default where that is more)
+        if (request->max_tokens < 0 || request->max_tokens > model->asr->info().max_tokens)
+            return fail(SF_ERR_ARGUMENT, "max_tokens out of range (0 to " + std::to_string(model->asr->info().max_tokens) + ")");
+        open_diffusion::asr::Request r;
+        r.samples = request->samples;
+        r.count = static_cast<size_t>(request->count);
+        r.rate = request->sample_rate;
+        r.language = request->language != nullptr ? request->language : "";
+        r.translate = request->task == SF_ASR_TASK_TRANSLATE;
+        r.timestamps = request->timestamps != 0;
+        r.prompt = request->prompt_utf8 != nullptr ? request->prompt_utf8 : "";
+        r.max_tokens = request->max_tokens;
+        open_diffusion::asr::Result res;
+        try {
+            // the lock only for a recognizer whose encoder runs on the NPU, as sf_speech_generate's; a language model
+            // that steps on the NPU takes it step by step itself, so another process's chat gets its tokens in between
+            std::optional<npu_lock> lock;
+            if (model->asr->holds_npu()) lock.emplace();
+            res = model->asr->transcribe(r, [&](const char* stage, int index, int total) {
+                if (lock) lock->yield();
+                return on_progress == nullptr || on_progress(stage, index, total, user) == 0;
+            });
+        } catch (const open_diffusion::Cancelled&) {
+            return fail(SF_ERR_CANCELLED, "The transcription was cancelled");
+        } catch (const std::invalid_argument& e) {
+            return fail(SF_ERR_ARGUMENT, e.what());
+        }
+        auto box = std::make_unique<asr_box>();
+        box->text = std::move(res.text);
+        box->language = std::move(res.language);
+        for (const auto& w : res.words) box->word_texts.push_back(w.text);
+        for (const auto& s : res.segments) box->segment_texts.push_back(s.text);
+        for (size_t i = 0; i < res.words.size(); ++i)
+            box->words.push_back({box->word_texts[i].c_str(), static_cast<float>(res.words[i].start),
+                                  static_cast<float>(res.words[i].end), res.words[i].confidence});
+        for (size_t i = 0; i < res.segments.size(); ++i)
+            box->segments.push_back({box->segment_texts[i].c_str(), static_cast<float>(res.segments[i].start),
+                                     static_cast<float>(res.segments[i].end)});
+        box->r.text = box->text.c_str();
+        box->r.language = box->language.c_str();
+        box->r.word_count = static_cast<int32_t>(box->words.size());
+        box->r.words = box->words.empty() ? nullptr : box->words.data();
+        box->r.segment_count = static_cast<int32_t>(box->segments.size());
+        box->r.segments = box->segments.empty() ? nullptr : box->segments.data();
+        bool any_speaker = false;
+        for (const auto& s : res.segments) {
+            box->speaker_texts.push_back(s.speaker);
+            any_speaker = any_speaker || !s.speaker.empty();
+        }
+        if (any_speaker) {
+            for (const std::string& s : box->speaker_texts) box->speakers.push_back(s.c_str());
+            box->r.segment_speakers = box->speakers.data();
+        }
+        box->r.windows = res.windows;
+        box->r.audio_seconds = static_cast<float>(static_cast<double>(request->count) / request->sample_rate);
+        box->r.encode_seconds = static_cast<float>(res.encode_seconds);
+        box->r.decode_seconds = static_cast<float>(res.decode_seconds);
+        sf_asr_result* p = &box->r;
+        {
+            std::lock_guard<std::mutex> g(asr_boxes_mutex);
+            asr_boxes.emplace(p, std::move(box));
+        }
+        *out = p;
+        return SF_OK;
+    });
+}
+
+void sf_asr_result_free(sf_asr_result* result) {
+    if (result == nullptr) return;
+    std::lock_guard<std::mutex> g(asr_boxes_mutex);
+    asr_boxes.erase(result);
+}

@@ -3,5 +3,11 @@ FastFlowLM/
 build/
 run/
 
+# test harness, run output and reports stay local (the kernels' own harness is tracked, without its build output)
+/harness/
+diffusion/kernels/open_kernels/harness/out/
+logs/
+.reports/
+
 # python bytecode
 __pycache__/

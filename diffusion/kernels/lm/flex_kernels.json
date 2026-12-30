@@ -1,0 +1,112 @@
+{
+  "format": "strixflow-lm-programs-v1",
+  "family": "LM-NPU2",
+  "layout": "decoding-layer",
+  "source": "FastFlowLM 1.0.17, flm-dev-kit/FLM_Xclbin/generic_decoding_layer (8 K/V heads) and Sweep_Next_Edit/decoding (4 K/V heads): one build per shape (MODEL_TYPE), 8-bit weights, PARALLEL_ROWS 32, QMM_LIMB_PRECISION 1; \"unit\": \"qwen3_5\" is Qwen3_5/qwen3_5_decoding (periods of three DeltaNet layers and one attention layer) with its decay gate in fp32",
+  "buckets": {},
+  "programs": [
+    {
+      "name": "QWEN3_ASR_1_7B",
+      "file": "QWEN3_ASR_1_7B.xclbin",
+      "dim": 2048, "heads": 16, "kv_heads": 8, "head_dim": 128, "ffn": 6144,
+      "vocab": 151936,
+      "qk_norm": true,
+      "eps": 1e-06,
+      "rtp_rms": 53248, "rtp_proj": 49664, "rtp_qk": 9216, "rtp_kv": 33792,
+      "weights": "q8_0"
+    },
+    {
+      "name": "SF_D2048_H16_8Y",
+      "file": "SF_D2048_H16_8Y.xclbin",
+      "dim": 2048, "heads": 16, "kv_heads": 8, "head_dim": 128, "ffn": 6144,
+      "vocab": 184704,
+      "qk_norm": true,
+      "eps": 1e-06,
+      "rtp_rms": 53248, "rtp_proj": 49664, "rtp_qk": 9216, "rtp_kv": 33792,
+      "weights": "q8_0"
+    },
+    {
+      "name": "SF_D1024_H16_8",
+      "file": "SF_D1024_H16_8.xclbin",
+      "dim": 1024, "heads": 16, "kv_heads": 8, "head_dim": 128, "ffn": 3072,
+      "vocab": 151936,
+      "qk_norm": true,
+      "eps": 1e-06,
+      "rtp_rms": 51200, "rtp_proj": 49664, "rtp_qk": 9216, "rtp_kv": 33792,
+      "weights": "q8_0"
+    },
+    {
+      "name": "SF_D2560_H32_8",
+      "file": "SF_D2560_H32_8.xclbin",
+      "dim": 2560, "heads": 32, "kv_heads": 8, "head_dim": 128, "ffn": 9728,
+      "vocab": 151936,
+      "qk_norm": true,
+      "eps": 1e-06,
+      "rtp_rms": 54272, "rtp_proj": 49664, "rtp_qk": 9216, "rtp_kv": 34816,
+      "weights": "q8_0"
+    },
+    {
+      "name": "SF_D3072_H24_8",
+      "file": "SF_D3072_H24_8.xclbin",
+      "dim": 3072, "heads": 24, "kv_heads": 8, "head_dim": 128, "ffn": 8192,
+      "vocab": 128256,
+      "qk_norm": false,
+      "eps": 1e-05,
+      "rtp_rms": 10304, "rtp_proj": 49664, "rtp_qk": 9216, "rtp_kv": 34304,
+      "weights": "q8_0"
+    },
+    {
+      "name": "SF_D3072_H32_8",
+      "file": "SF_D3072_H32_8.xclbin",
+      "dim": 3072, "heads": 32, "kv_heads": 8, "head_dim": 128, "ffn": 9216,
+      "vocab": 131072,
+      "qk_norm": false,
+      "eps": 1e-05,
+      "rtp_rms": 10304, "rtp_proj": 49664, "rtp_qk": 9216, "rtp_kv": 34816,
+      "weights": "q8_0"
+    },
+    {
+      "name": "SF_D2048_H16_4",
+      "file": "SF_D2048_H16_4.xclbin",
+      "dim": 2048, "heads": 16, "kv_heads": 4, "head_dim": 128, "ffn": 4096,
+      "vocab": 100353,
+      "qk_norm": false,
+      "eps": 1e-05,
+      "rtp_rms": 53248, "rtp_proj": 49664, "rtp_qk": 5120, "rtp_kv": 33792,
+      "weights": "q8_0"
+    },
+    {
+      "name": "SF_D2048_H16_4B",
+      "file": "SF_D2048_H16_4B.xclbin",
+      "dim": 2048, "heads": 16, "kv_heads": 4, "head_dim": 128, "ffn": 6144,
+      "vocab": 0,
+      "qk_norm": false,
+      "eps": 1e-05,
+      "rtp_rms": 53248, "rtp_proj": 49664, "rtp_qk": 5120, "rtp_kv": 33792,
+      "weights": "q8_0"
+    },
+    {
+      "name": "SF_D3584_H28_4",
+      "file": "SF_D3584_H28_4.xclbin",
+      "dim": 3584, "heads": 28, "kv_heads": 4, "head_dim": 128, "ffn": 18944,
+      "vocab": 152064,
+      "qk_norm": false,
+      "bias": true,
+      "eps": 1e-06,
+      "rtp_rms": 11328, "rtp_proj": 49664, "rtp_qk": 5120, "rtp_kv": 34560,
+      "weights": "q8_0"
+    },
+    {
+      "name": "SF_Q35_D2048",
+      "file": "SF_Q35_D2048.xclbin",
+      "unit": "qwen3_5",
+      "dim": 2048, "heads": 8, "kv_heads": 2, "head_dim": 256, "ffn": 6144,
+      "vocab": 0,
+      "qk_norm": true,
+      "eps": 1e-06,
+      "rtp_qk": 53248, "rtp_kv": 53536,
+      "weights": "q8_0"
+    }
+  ],
+  "complete": true
+}

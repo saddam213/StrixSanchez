@@ -336,3 +336,432 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
+
+
+5. The speech models' rules: audio.cpp, OmniVoice and Reverb TTS
+------------------------------------------------------------------
+
+The request rules of the speech models in diffusion/speech/speech.cpp (the prompts, the language table speech_languages.inc,
+the voice design vocabulary, the target length estimates, the text chunks, the masked decoding and its sampling, the
+reference audio's and the output's silence rules) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp
+(src/models/omnivoice, src/community_models/reverb), Copyright 2026 ShugoAI LLC, which ports them from OmniVoice,
+https://github.com/k2-fsa/OmniVoice, and Reverb TTS, https://github.com/software-mansion-labs/Reverb-TTS. All three are
+under the Apache License, Version 2.0 (its text is in section 3 above). The speech models' weights are not part of this
+library: they are read from the user's GGUF files and keep their own licences (OmniVoice's, Reverb TTS's CC BY-NC 4.0,
+the Higgs Audio v2 tokenizer's Boson Higgs Audio 2 Community License).
+
+
+6. The speech recognizers' rules: audio.cpp, Whisper, Granite Speech, Cohere Transcribe, NVIDIA NeMo
+------------------------------------------------------------------------------------------------------
+
+The decoding rules of the speech recognizers in diffusion/asr/asr_whisper.cpp, diffusion/asr/asr_granite.cpp,
+diffusion/asr/asr_cohere.cpp, diffusion/asr/asr_fastconformer.cpp and diffusion/asr/asr_nemo.cpp (Whisper's prompts, the loop
+repair, the coverage and early end-of-text recoveries, the word alignment from the cross attention, the continuation
+windows; Granite's CTC pieces and word rules; Cohere Transcribe's and Canary's prompts and chunk plans; Parakeet's TDT
+decoding and word rules; the NeMo log-mel front end with its dither and normalization, the dw_striding subsampling) are
+ported from audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/crisperwhisper, src/community_models/
+granite5asr, src/models/cohere_asr2, src/models/cohere_asr, src/models/canary_asr, src/community_models/parakeet_tdt,
+src/framework/audio), Copyright 2026 ShugoAI LLC, under the Apache License, Version 2.0 (its text is in section 3
+above). Granite's encoder follows the checkpoint's own granite_encoder.py (IBM, Apache License 2.0); the FastConformer
+encoder and NeMo's Transformer decoder follow NVIDIA NeMo, https://github.com/NVIDIA/NeMo (Apache License 2.0). The
+models' weights are not part of this library: they are read from the user's GGUF files (and, for a Whisper GGUF with
+Hugging Face's names, the checkpoint's config and tokenizer files beside it) and keep their own licences (Whisper's MIT /
+Apache 2.0, TheWhisper's CC BY 4.0, CrisperWhisper 2.0's non-commercial research licence, Granite Speech's and Cohere
+Transcribe's Apache 2.0, Parakeet TDT v3's and Canary 180M Flash's CC BY 4.0).
+
+
+7. ACE-Step 1.5 base and MOSS-SoundEffect v2 from GGUF: ACE-Step, MOSS-SoundEffect, Wan, DAC, audio.cpp
+------------------------------------------------------------------------------------------------------
+
+ACE-Step 1.5 base's task instructions and conditioning (extract, lego, complete; StrixFlow.cpp acestep_instruction,
+diffusion/engine/engine_media.cpp) follow ACE-Step 1.5, https://github.com/ace-step/ACE-Step-1.5 (MIT License), as diffusers'
+AceStepPipeline and audio.cpp's src/models/ace_step (Apache License 2.0) carry them. MOSS-SoundEffect v2's model
+(diffusion/music/mosssfx.hpp, mosssfx_text.hpp, mosssfx_dac.hpp, kernels/open_kernels/mosssfx_pipeline.py) follows the
+upstream moss_soundeffect_v2 package of https://github.com/OpenMOSS/MOSS-TTS (Apache License 2.0): its Wan 2.1 DiT
+(https://github.com/Wan-Video/Wan2.1, Apache License 2.0, through DiffSynth-Studio, Apache License 2.0), its DAC decoder
+(Descript Audio Codec, https://github.com/descriptinc/descript-audio-codec, MIT License) and its Qwen3 prompt encoder;
+the sampling defaults and the decode crop follow audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/
+moss_soundeffect), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3 above). The models' weights
+are not part of this library: they are read from the user's GGUF files and keep their own licences (ACE-Step 1.5's MIT,
+MOSS-SoundEffect v2's Apache 2.0, Qwen3's Apache 2.0).
+
+
+8. Qwen3-ASR and Confucius4 R2T2 from GGUF: audio.cpp, Qwen3-ASR, transformers
+------------------------------------------------------------------------------
+
+The rules of diffusion/asr/asr_qwen3.cpp (the front end's peak normalization and minimum length, the prompt, the audio
+placeholders, the 30 s chunk plan, the parsing of "language X<asr_text>"; Confucius4 R2T2's text post-processing with
+its repetition repair, ported from qwen_asr's detect_and_fix_repetitions) are ported from audio.cpp,
+https://github.com/0xShug0/audio.cpp (src/models/qwen3_asr, src/community_models/confucius4_r2t2,
+src/framework/modules/speech_encoders/qwen3_audio_encoder_runtime.cpp), Copyright 2026 ShugoAI LLC, Apache License 2.0
+(its text is in section 3 above). The audio encoder and the language model follow transformers' qwen3_asr and qwen3
+models, https://github.com/huggingface/transformers (Apache License 2.0), and Qwen3-ASR,
+https://github.com/QwenLM/Qwen3-ASR (Apache License 2.0). The tokenizer.json made for a GGUF without one follows
+transformers' Qwen2Tokenizer. The models' weights are not part of this library: they are read from the user's GGUF files
+and keep their own licences (Qwen3-ASR 0.6B and 1.7B: Apache 2.0; Confucius4 R2T2: the NetEase Youdao Model Use License
+Agreement, which among others requires a separate licence above 100 million monthly active users or RMB 1 billion annual
+revenue, forbids using the model to improve other commercial AI models, lists prohibited high-risk uses and asks that
+derivative works carry a disclaimer of the original right-holder).
+The pieces of audio over the single pass length are cut as qwen_asr's split_audio_into_chunks cuts them
+(qwen_asr/inference/utils.py of https://github.com/QwenLM/Qwen3-ASR, Apache License 2.0).
+
+
+9. MOSS Transcribe Diarize from GGUF: audio.cpp, OpenMOSS
+---------------------------------------------------------
+
+The rules of diffusion/asr/asr_moss.cpp (the 30 s chunks of the encoder, the four-frame adaptor, the prompt with its time
+markers and the model's instruction, the greedy decoding, the parsing of "[start][Sxx]text[end]" turns) are ported
+from audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/moss_transcribe_diarize), Copyright 2026 ShugoAI LLC,
+Apache License 2.0 (its text is in section 3 above), which follows OpenMOSS's MOSS-Transcribe-Diarize,
+https://github.com/OpenMOSS/MOSS-Transcribe-Diarize. The model's weights are not part of this library: they are read
+from the user's GGUF file and keep their own licence (Apache 2.0).
+
+
+10. NeuTTS from GGUF: audio.cpp, Neuphonic's NeuTTS and NeuCodec
+---------------------------------------------------------------
+
+The rules of diffusion/speech/speech_neutts.cpp (the prompt with the voice's reference text and codes and the emotion token,
+the sampling with the end masked for 50 tokens, the logits rounded to bf16, top-k 50 and the draw of the CPU path,
+NeuCodec's decoder with its FSQ levels, ResNet blocks, transformer layers with RoPE over the head index and the ISTFT)
+are ported from audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/neutts,
+src/framework/codecs/fsq_audio_codec_runtime.cpp, src/framework/audio/istft_graph.cpp,
+src/framework/sampling/hf_sampler.cpp), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3
+above), which follows Neuphonic's NeuTTS, https://github.com/neuphonic/neutts, and NeuCodec,
+https://huggingface.co/neuphonic/neucodec. The models' weights and voices are not part of this library: they are read
+from the user's GGUF file and keep their own licences (NeuTTS 2E: the NeuTTS Open License v1.0, embedded in the GGUF,
+which licenses commercial use only to a legal entity under 5 million US dollars of annual revenue and requires the
+licence to be passed on with the work and modified files to be marked; NeuCodec: its model card's).
+
+11. Chatterbox Turbo from GGUF: audio.cpp, Resemble AI's Chatterbox, CosyVoice
+------------------------------------------------------------------------------
+
+The rules of diffusion/speech/speech_chatterbox.cpp (the text's punctuation rules, the text chunks, the T3 conditioning and its
+sampling with the repetition penalty, top-k, top-p and audio.cpp's Mersenne Twister draw, the speech tokens' filter and
+silence tokens, S3Gen's flow encoder, meanflow decoder and HiFT vocoder with its harmonic source and the trim fade) are
+ported from audio.cpp, https://github.com/0xShug0/audio.cpp (src/community_models/chatterbox_turbo,
+src/framework/codecs/s3gen_runtime.cpp, src/framework/modules/vocoders/hift_vocoder.cpp,
+src/framework/text/chunking.cpp), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3 above), and
+from Resemble AI's chatterbox package, https://github.com/resemble-ai/chatterbox (tts_turbo.py, models/t3,
+models/s3gen), Copyright (c) 2025 Resemble AI, MIT License, whose S3Gen modules are modified from CosyVoice,
+https://github.com/FunAudioLLM/CosyVoice, Copyright (c) 2024 Alibaba Inc, Apache License 2.0, with parts from
+Matcha-TTS (MIT), HiFi-GAN (MIT), ParallelWaveGAN (MIT), BigVGAN (MIT) and WeNet / ESPnet (Apache License 2.0). The
+model's weights are not part of this library: they are read from the user's GGUF file and keep their own licence
+(Chatterbox Turbo: MIT, its model card's).
+
+12. Libra TTS from GGUF: audio.cpp, Ekam's Libra-TTS, the Qwen3 TTS speech tokenizer
+------------------------------------------------------------------------------------
+
+The rules of diffusion/speech/speech_libra.cpp (the text chunks of diffusion/speech/text_chunking.hpp, the language detection, the
+English pronunciation hints and the Chinese rare-token split, the prompt with its style, language and voice tokens, the
+talker and residual predictor with their low-rank factors, the masked and penalised first code and the counter-hash
+Gumbel draw) and of diffusion/speech/qwen3_speech_decoder.hpp (the Qwen3 TTS speech tokenizer's decoder and the mapping of
+Libra's packed codec into it) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp
+(src/community_models/libra_tts, src/framework/codecs/qwen3_audio_tokenizer_decoder.cpp,
+src/framework/text/chunking.cpp, src/framework/text/markup_tags.cpp), Copyright 2026 ShugoAI LLC, Apache License 2.0
+(its text is in section 3 above), which follows Libra-TTS, https://huggingface.co/Ekam/Libra-TTS and
+https://github.com/ekambrar100/Libra-TTS (Apache License 2.0), whose codec is the Qwen3 TTS speech tokenizer's decoder,
+https://huggingface.co/Qwen/Qwen3-TTS-Tokenizer-12Hz (Apache License 2.0). The model's weights, voices and pronunciation
+files are not part of this library: they are read from the user's GGUF file and keep their own licence (Libra-TTS:
+Apache License 2.0, embedded in the GGUF).
+
+13. MagpieTTS from GGUF: audio.cpp, NVIDIA's MagpieTTS, NeMo and NanoCodec
+-------------------------------------------------------------------------
+
+The rules of diffusion/speech/speech_magpie.cpp (the encoder-decoder with its cross-attention and attention prior, the local
+transformer, classifier-free guidance, the special codes, top-k and audio.cpp's emulation of torch.multinomial on the
+CPU generator, the end-of-speech rules), of diffusion/speech/magpie_text.hpp (the IPA, character, ByT5 and Mandarin pinyin text
+tokenizers with their token tables) and of diffusion/speech/nano_codec.hpp (NanoCodec's FSQ and causal HiFi-GAN decoder) are
+ported from audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/magpie_tts,
+src/framework/codecs/nemo_nano_codec_runtime.cpp, src/framework/text/mandarin_pinyin_reader.cpp,
+src/framework/sampling/hf_sampler.cpp), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3
+above), which follows NVIDIA NeMo, https://github.com/NVIDIA/NeMo (Apache License 2.0). The model's weights, voices,
+codec and dictionaries are not part of this library: they are read from the user's GGUF file and keep their own
+licences. MagpieTTS Multilingual 357M and NanoCodec (https://huggingface.co/nvidia/magpie_tts_multilingual_357m,
+https://huggingface.co/nvidia/nemo-nano-codec-22khz-1.89kbps-21.5fps) are under the NVIDIA Open Model License
+Agreement: the models may be used, modified and distributed commercially, a distribution must carry a copy of the
+agreement and the notice "Licensed by NVIDIA Corporation under the NVIDIA Open Model License", and the rights end if
+the model's safety guardrails are bypassed or disabled without a substantially similar replacement, or if the licensee
+brings patent or copyright litigation against NVIDIA over the model (the agreement on the model cards is the binding
+text). The pronunciation dictionaries keep theirs (the CMU Pronouncing Dictionary: BSD-style; NVIDIA's IPA
+dictionaries and heteronym lists: Apache License 2.0).
+
+14. VoxMel from GGUF: audio.cpp, VoxDance Lab's VoxMel, Vocos
+-------------------------------------------------------------
+
+The rules of diffusion/speech/speech_voxmel.cpp (the prompt with its special and null-text embeddings, the three guidance
+branches, the Qwen2 backbone's use, the flow heads with their Euler steps and guidance, the residual tiers, the
+reference's mel front end, audio.cpp's emulation of PyTorch's CUDA TensorIterator randn and the Vocos vocoder with its
+ISTFT) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/voxmel_tts,
+src/framework/modules/vocoders/vocos_vocoder.cpp, src/framework/audio/istft_graph.cpp,
+src/framework/sampling/torch_random.cpp), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3
+above), which follows VoxMel, https://github.com/VoxDance-Lab/VoxMel (Apache License 2.0), and Vocos,
+https://github.com/gemelo-ai/vocos (MIT License, Copyright (c) 2023 Charactr Inc.). The model's weights are not part of
+this library: they are read from the user's GGUF file and keep their own licences (VoxMel 0.6B: Apache License 2.0;
+charactr/vocos-mel-24khz: MIT).
+
+15. Qwen3 TTS from GGUF: audio.cpp, Qwen's Qwen3-TTS
+----------------------------------------------------
+
+The rules of diffusion/speech/speech_qwen3tts.cpp (the CustomVoice, VoiceDesign and Base voice clone prompts with their codec
+prefixes, speakers and dialects, the talker's logits processors, the code predictor's loop, the CPU sampler of
+hf_sampler.cpp, the text chunks and the offline windows of the speech tokenizer's decoder) and the Base checkpoints'
+encoders of diffusion/speech/qwen3_speech_encoder.hpp (the speech tokenizer's encoder and its quantizers, the ECAPA-TDNN speaker
+encoder and its mel front end) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/qwen3_tts,
+src/framework/sampling/hf_sampler.cpp, src/framework/codecs/qwen3_audio_tokenizer_decoder.cpp,
+src/framework/codecs/qwen3_audio_tokenizer_encoder.cpp), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in
+section 3 above), which follows Qwen3-TTS, https://github.com/QwenLM/Qwen3-TTS (Apache License 2.0), transformers' Mimi,
+https://github.com/huggingface/transformers (Apache License 2.0), and SpeechBrain's ECAPA-TDNN,
+https://github.com/speechbrain/speechbrain (Apache License 2.0). The models' weights and tokenizer files are not part of
+this library: they are read from the user's GGUF file and keep their own licence (Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice,
+-0.6B-CustomVoice, -1.7B-VoiceDesign, -1.7B-Base, -0.6B-Base: Apache License 2.0).
+
+16. tiny-voca from GGUF: audio.cpp, n4ze3m's tiny-voca and dizione
+-----------------------------------------------------------------
+
+The rules of diffusion/speech/speech_tinyvoca.cpp (the sentences and their cuts, the three transformer stacks, the duration
+predictor, the pitch rules and the source-filter waveform head) are ported from audio.cpp,
+https://github.com/0xShug0/audio.cpp (src/community_models/tiny_voca), and diffusion/speech/dizione/ is audio.cpp's C++ port
+of dizione, the model's phonemizer (src/community_models/tiny_voca/dizione, copied with its one include of audio.cpp's
+framework replaced by dizione/ascii.h), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3 above).
+They follow tiny-voca, https://huggingface.co/n4ze3m/tiny-voca, and dizione, https://github.com/n4ze3m/dizione (Apache
+License 2.0); dizione/tables_data.inc holds dizione's data tables and dizione/unicode_tables.inc character properties
+from the Unicode Character Database (Unicode License v3, Copyright (c) 1991-2025 Unicode, Inc.). The model's weights and
+the phonemizer's dictionary are not part of this library: they are read from the user's GGUF file and keep their own
+licences (tiny-voca: Apache License 2.0; its lexicon is built from CMUdict, BSD-style licence, and from Google's
+Wikipedia Homograph Data, Apache License 2.0).
+
+17. Stable Audio 3 Medium from GGUF: stable-audio-tools, audio.cpp
+------------------------------------------------------------------
+
+The Medium autoencoder's rules in diffusion/music/sa3_vae.hpp (the blocks over the whole chunk with a sliding window of one
+latent's group each way, the decoder's sine-gated MLPs) and the differential attention of the DiT the kernel set plans
+(open_kernels/stableaudio_pipeline.py) follow stable-audio-tools, https://github.com/Stability-AI/stable-audio-tools
+(models/autoencoders.py TransformerResamplingBlock, models/transformer.py Attention; MIT License, Copyright (c) 2023
+Stability AI), and audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/stable_audio/same_autoencoder.cpp),
+Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3 above). The model's weights and tokenizer are not
+part of this library: they are read from the user's GGUF file and keep their own licence (stabilityai/stable-audio-3-medium:
+the Stability AI Community License; its T5Gemma text encoder: the Gemma Terms of Use).
+
+
+18. Granite Speech 5.0 2B from GGUF: audio.cpp, IBM's Granite Speech
+--------------------------------------------------------------------
+
+The rules of diffusion/asr/asr_granite2b.cpp (the log-mel pairs, the Conformer encoder with Shaw's relative positions and
+its CTC bypass, the windowed Q-Former projector, the chat prompt with its language, keyword and translation
+instructions, the greedy decoding) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp
+(src/community_models/granite_speech5), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3 above),
+which follows IBM's Granite Speech, https://huggingface.co/ibm-granite. The model's weights are not part of this
+library: they are read from the user's GGUF file and keep their own licence (Apache 2.0).
+
+
+19. Voxtral Realtime from GGUF: audio.cpp, Mistral AI's Voxtral
+---------------------------------------------------------------
+
+The rules of diffusion/asr/asr_voxtral.cpp (the log-mel with its fixed floor, the causal encoder with its sliding window,
+the four-frame adaptor, the delay conditioning of the language model's norms, the stream of one audio row and one token
+a step, the Tekken vocabulary) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp
+(src/models/voxtral_realtime), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3 above), which
+follows Mistral AI's Voxtral Mini 4B Realtime, https://huggingface.co/mistralai/Voxtral-Mini-4B-Realtime-2602. The
+model's weights and tokenizer are not part of this library: they are read from the user's GGUF file and keep their own
+licence (Apache 2.0).
+
+
+20. Higgs Audio v3 STT from GGUF: audio.cpp, Boson AI's Higgs Audio
+-------------------------------------------------------------------
+
+The rules of diffusion/asr/asr_higgs.cpp (the 4 s chunks of the Whisper encoder and their key masks, the pooling projector,
+the prompt and its default instruction, the greedy decoding, the removal of repeated phrases from the text) are ported
+from audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/higgs_audio_stt), Copyright 2026 ShugoAI LLC, Apache
+License 2.0 (its text is in section 3 above), which follows Boson AI's Higgs Audio v3 STT,
+https://huggingface.co/bosonai/higgs-audio-v3-stt. The model's weights and tokenizer are not part of this library: they
+are read from the user's GGUF file and keep their own licence (Apache 2.0).
+
+
+21. VibeVoice ASR from GGUF: audio.cpp, Microsoft's VibeVoice
+-------------------------------------------------------------
+
+The rules of diffusion/asr/asr_vibevoice.cpp (the level of the audio, the causal convolution tokenizers and the frames their
+segments hand on, the noise of the acoustic frames and its random numbers, the connectors, the prompt, the greedy
+decoding, the reading of the JSON reply) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp
+(src/models/vibevoice_asr, src/framework/sampling/torch_random.cpp), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its
+text is in section 3 above), which follows Microsoft's VibeVoice, https://github.com/microsoft/VibeVoice (MIT License,
+Copyright (c) Microsoft Corporation). The model's weights and tokenizer are not part of this library: they are read from
+the user's GGUF file and keep their own licence (microsoft/VibeVoice-ASR: MIT; its Qwen2.5 language model: Apache 2.0).
+
+22. Voxtral TTS from GGUF: audio.cpp, Mistral AI's Voxtral
+-----------------------------------------------------------
+
+The rules of diffusion/speech/speech_voxtral.cpp (the prompt with the voice's embeddings, the semantic code's masks, the
+acoustic flow's steps, guidance and levels, the next row's embeddings, the codec's stages, windows and chunked decoding,
+and the noise of src/framework/sampling/torch_random.cpp) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp
+(src/models/voxtral_tts), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3 above), which follows
+Mistral AI's Voxtral-4B-TTS-2603, https://huggingface.co/mistralai/Voxtral-4B-TTS-2603. The model's weights, voice
+embeddings and tokenizer are not part of this library: they are read from the user's GGUF file and keep their own licence
+(mistralai/Voxtral-4B-TTS-2603: CC BY-NC 4.0, non-commercial; its model card: the voice references are licensed under
+CC BY-NC 4 and the model inherits the same license).
+
+23. Higgs Audio v3 TTS from GGUF: audio.cpp, Boson AI's Higgs Audio
+------------------------------------------------------------------
+
+The rules of diffusion/speech/speech_higgs.cpp (the prompt and its reference rows, the delay pattern, the seeded codebook draw
+with its hash, the end of the speech, the codec's tail frames and windows, the reference's preparation) are ported from
+audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/higgs_audio_tts), Copyright 2026 ShugoAI LLC, Apache License
+2.0 (its text is in section 3 above), which follows Boson AI's Higgs Audio, https://github.com/boson-ai/higgs-audio. The
+model's weights and tokenizer are not part of this library: they are read from the user's GGUF file and keep their own
+licence (bosonai/higgs-tts-3-4b: the Boson Higgs Audio v3 Research and Non-Commercial License; its model card: released
+for research and non-commercial use; production, hosted APIs, or revenue-generating use requires a separate commercial
+license; prohibited: voice cloning without consent, impersonation, fraud, election deception, biometric surveillance,
+or any unlawful use. Its notice: "Boson Higgs Audio v3 is licensed under the Boson Higgs Audio v3 Research and
+Non-Commercial License, Copyright (c) Boson AI USA, Inc. All Rights Reserved.").
+
+24. VoxCPM2 from GGUF: audio.cpp, OpenBMB's VoxCPM
+--------------------------------------------------
+
+The rules of diffusion/speech/speech_voxcpm2.cpp (the text's normalization, tokens and CJK split, the prefill rows and masks,
+the two language models' steps with FSQ and fusion, the local encoder, the DiT and its CFM sampler with the sway
+schedule, the optimized guidance scale and the noise of src/framework/sampling/torch_random.cpp, the stop and retry rules,
+the chunks and their continuation, the AudioVAE's encoder and decoder) are ported from audio.cpp,
+https://github.com/0xShug0/audio.cpp (src/models/voxcpm2), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in
+section 3 above), which follows OpenBMB's VoxCPM, https://github.com/OpenBMB/VoxCPM (Apache License 2.0). The model's
+weights and tokenizer are not part of this library: they are read from the user's GGUF file and keep their own licence
+(openbmb/VoxCPM2: Apache License 2.0; its model card: free for commercial use).
+
+25. HeartMuLa from GGUF: audio.cpp, HeartMuLa and HeartCodec
+------------------------------------------------------------
+
+The rules of diffusion/music/music_heartmula.cpp (the tags' and lyrics' prompt rows with the MuQ row and the unconditional
+embedding, the backbone's and local decoder's steps with Llama 3's scaled RoPE, the classifier-free guidance and top-k
+draw with torch's CUDA exponential values, the end of audio, HeartCodec's conditioning, flow estimator, Euler steps,
+chunks and cross-fade, its scalar decoder, and the Philox noise of src/framework/sampling/torch_random.cpp) are ported
+from audio.cpp, https://github.com/0xShug0/audio.cpp (src/models/heartmula, src/framework/codecs/heartcodec_runtime.cpp),
+Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3 above), which follows HeartMuLa's models,
+https://huggingface.co/HeartMuLa/HeartMuLa-oss-3B and https://huggingface.co/HeartMuLa/HeartCodec-oss-20260123. The model's weights and tokenizer are not part of this library: they are read from
+the user's GGUF file and keep their own licence (HeartMuLa/HeartMuLa-oss-3B and HeartCodec-oss: Apache License 2.0).
+
+26. ACE Music V1 Flash from GGUF: audio.cpp, TimeDomain's ACE Music, py3langid
+-------------------------------------------------------------------------------
+
+The rules of diffusion/music/music_acemusic.cpp (the chat prompt, the plan and its duration repair, the language model's loop
+and orthogonal injection, the music tokens' sampling with the repetition penalty, the caption, metas and lyric prompts,
+the Qwen3.5 stacks with the Gated DeltaNet and the DiT's backward scans and refiners, the DiT's conditioning, the
+Threefry noise and the third-order Adams-Bashforth solver, the windows and their redo and cross-fades, the spectral
+decoder's blocks, phase-packed upsampling and inverse STFT) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp
+(src/models/ace_music), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is in section 3 above), which follows
+TimeDomain's ACE-Music/ACE-Music-V1-Flash code (Apache License 2.0). The lyrics' language classifier is py3langid's byte
+n-gram Naive Bayes, BSD 3-Clause License: "py3langid - Language Identifier. Modifications (fork): Copyright (c) 2021,
+Adrien Barbaresi. Original code: Copyright (c) 2011 Marco Lui <saffsd@gmail.com>. Based on research by Marco Lui and Tim
+Baldwin. All rights reserved." (its tables are read from the GGUF file, which carries the licence as LICENSE-py3langid).
+The model's weights and tokenizers are not part of this library: they are read from the user's GGUF file and keep their
+own licence (ACE-Music/ACE-Music-V1-Flash: the ACE Music v1 Flash Community License Agreement, Copyright (c) 2026
+TimeDomain, Inc.; commercial use is permitted below USD 500,000 of annual revenue, a music generation service needs a
+separate licence, and a product that uses the model must show "ACE Music" linked to https://acemusic.ai, see its
+Section 3).
+
+27. Supertonic 3 from GGUF: audio.cpp, Supertone's Supertonic
+------------------------------------------------------------
+
+The rules of diffusion/speech/speech_supertonic.cpp (the text preparation and its replacements, the language tags, the
+duration predictor, the text encoder with its style attentions, the vector field's blocks, time embedding, relative
+RoPE and guidance, numpy's normal over mt19937 and the vocoder) are ported from audio.cpp,
+https://github.com/0xShug0/audio.cpp (src/models/supertonic), Copyright 2026 ShugoAI LLC, Apache License 2.0 (its text is
+in section 3 above), which follows Supertone's Supertonic, https://github.com/supertone-inc/supertonic (its sample code: MIT
+License) and https://huggingface.co/Supertone/supertonic-3. The model's weights,
+voice styles and unicode indexer are not part of this library: they are read from the user's GGUF file and keep their
+own licence (Supertone/supertonic-3: BigScience Open RAIL-M License, whose use-based restrictions (its Attachment A) apply
+to every use of the model and must be passed on with it).
+
+28. GigaEdge TTS from GGUF: audio.cpp, the GigaEdge SDK's text stage, ai-sage's GigaEdge models
+---------------------------------------------------------------------------------------------
+
+The rules of diffusion/speech/speech_gigaedge.cpp (the sentences, pauses and seeds of the session, the BERT layer and the pause
+model, the VITS text encoder and its prosody head, the prior, the stochastic duration predictor in reverse with its
+rational-quadratic spline, the streaming flow and HiFi-GAN windows with their carried states, and the text models: the
+RoFormer stress model, the DistilBERT and palette-coded BERT homograph models) are ported from audio.cpp,
+https://github.com/0xShug0/audio.cpp (src/community_models/gigaedge_tts), Copyright 2026 ShugoAI LLC, Apache License 2.0
+(its text is in section 3 above). diffusion/speech/gigaedge/ is audio.cpp's copy of the text stage of the "vits" TTS backend of
+the GigaEdge SDK, https://github.com/salute-developers/giga-edge-sdk (commit 2b6ffad3c4f07be7a1447f267c1e12009698c6eb,
+giga_edge/modules/tts/.../backends/vits), copied with its includes and namespace renamed and its shim.h rewritten for
+this library (the files in memory, the JSON value over nlohmann::json); audio.cpp's changes to the SDK's files were
+include paths and namespaces, an #include <algorithm> in latin.cpp, JSON through its own reader, the text models opened
+through the package reader and an observer of the homograph decisions. The SDK's licence:
+
+    MIT License
+
+    Copyright (c) 2026 Giga
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+The model's weights, vocabulary and text data are not part of this library: they are read from the user's GGUF file
+and keep the licences its NOTICE lists (the voice's models: the package's terms, MIT for ai-sage's GigaEdge models; the
+first layer of ai-forever/ruBert-base: Apache License 2.0; RUAccent's dictionaries and models: MIT, Denis Petrov; Silero
+Stress's homograph model: MIT, Silero Team; english.dict, built from the CMU Pronouncing Dictionary: BSD-style licence,
+Copyright (C) 1993-2015 Carnegie Mellon University, with names from Wikidata, CC0 1.0). The CC BY-SA dictionaries of the
+original package (yo.dict, morph.dict) are not in audio.cpp's GGUF and not read.
+
+29. YuE2 from GGUF: audio.cpp, m-a-p's YuE2, Qwen's tokenizer, Oobleck
+---------------------------------------------------------------------
+
+The rules of diffusion/music/music_yue2.cpp (the prompt and its routes, the tiktoken vocabulary's specials, the score's and
+the music tokens' sampling with its repetition penalty and guidance, the AR's context of the NAR, the NAR's inputs,
+time embedding and midpoint flow, the VAE's tiles) are ported from audio.cpp, https://github.com/0xShug0/audio.cpp
+(src/models/yue2 and src/framework/codecs/oobleck_audio_vae_runtime.cpp), Copyright 2026 ShugoAI LLC, Apache License 2.0
+(its text is in section 3 above), which follows m-a-p's YuE2, https://huggingface.co/m-a-p/YuE2-3B. The tokenizer.json
+built at load follows transformers' TikTokenConverter (Apache License 2.0). The model's weights and vocabulary are not
+part of this library: they are read from the user's files and keep their own licence (m-a-p/YuE2-3B and audio.cpp's
+Yue2-3B-GGUF: CC BY-NC 4.0, non-commercial use only).
+
+30. The language models' token step on the NPU: FastFlowLM's decoding-layer programs
+------------------------------------------------------------------------------------
+
+Powered by [FastFlowLM](https://github.com/ROCm/FastFlowLM)
+
+The programs of the kernel set LM-NPU2 that is built into StrixFlow.dll (one .xclbin per model shape) are built from
+the sources of FastFlowLM 1.0.17, https://github.com/ROCm/FastFlowLM (flm-dev-kit/FLM_Xclbin: generic_decoding_layer
+and Sweep_Next_Edit/decoding, the overlays of a decoder layer and their kernels), for the shapes of our models and
+with 8-bit weights in every matrix. The run sequences of diffusion/common/npu_lm.cpp and diffusion/common/npu_q35.cpp
+(the instructions of a layer's run and of the head's, and those of a period of layers of the kit's
+Qwen3_5/qwen3_5_decoding program, of which the set holds no build) are ported from the engines of the same developer
+kit (flm-dev-kit/FLM_DLL), and the weight blocks they write are that kit's formats. FastFlowLM, its NPU kernels and
+developer kit included, is licensed under the MIT License:
+
+    MIT License
+
+    Copyright (c) 2026 Advanced Micro Devices, Inc.
+
+    Permission is hereby granted, free of charge, to any person obtaining a copy
+    of this software and associated documentation files (the "Software"), to deal
+    in the Software without restriction, including without limitation the rights
+    to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+    copies of the Software, and to permit persons to whom the Software is
+    furnished to do so, subject to the following conditions:
+
+    The above copyright notice and this permission notice shall be included in all
+    copies or substantial portions of the Software.
+
+    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+    SOFTWARE.
+
+Files of the developer kit that carry a licence line of their own (the designs derived from mlir-aie: Apache License 2.0
+with LLVM Exceptions, its text in section 3 above) keep that licence. The models' weights are not part of this library:
+they are read from the user's GGUF files and keep their own licences.

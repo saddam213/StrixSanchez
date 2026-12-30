@@ -9,7 +9,7 @@
     Needs the tools and C:\dev layout that FastFlowLM\src\WinSetup.ps1 sets up.
 
 .PARAMETER FastFlowLMRoot
-    The FastFlowLM checkout to build against, at the commit named in README.md. Defaults to a FastFlowLM
+    The FastFlowLM checkout to build against, on our strixflow branch (README.md). Defaults to a FastFlowLM
     folder beside this script (ignored by git).
 
 .PARAMETER Kernels
